@@ -133,6 +133,14 @@ def get_current_resolution_officer(
     return _get_current_staff_with_permission(credentials, settings, "complaint:resolve")
 
 
+def get_current_monitoring_registrar(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    settings: Settings = Depends(get_settings),
+) -> Actor:
+    """Require the trusted assignment workflow's Agent 3 registration capability."""
+    return _get_current_staff_with_permission(credentials, settings, "complaint:monitoring:register")
+
+
 def get_current_independent_verification_reviewer(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),

@@ -116,6 +116,8 @@ alembic -c backend/alembic.ini upgrade head
 
 Load only approved authority-directory records into `monitoring_authorities`. The application integration should register each case using Agent 2's already-selected policy and deadline. Then start the deterministic worker in a separate process:
 
+Agent 2's trusted assignment workflow can register a case through `PUT /api/v1/staff/monitoring/cases/{public_reference}` after its routing and SLA values have been validated. The caller must have the explicit `complaint:monitoring:register` capability. The body contains `jurisdiction_id`, `department_id`, `assigned_officer_subject`, `sla_policy_id`, `sla_policy_version`, and timezone-aware `sla_deadline_at`; Agent 3 stores these values and does not select or calculate policy. Repeating an identical registration is safe; a conflicting registration returns `409` and does not overwrite active monitoring state. This HTTP endpoint commits its own database transaction; an in-process assignment workflow can instead call `register_monitoring_case` in its transaction. The upstream assignment service still needs to call one of these integration points when an assignment is accepted.
+
 ```powershell
 python -m backend.app.workers.monitoring_worker
 ```
@@ -132,7 +134,7 @@ python -m backend.app.workers.monitoring_worker --once
 - The configured authority directory must reflect the approved jurisdiction and department hierarchy. Reviewer independence must be enforced by trusted data and permissions.
 - Confirm image storage, malware scanning, retention, and model-provider data handling before production.
 - Build a frontend notification inbox or approved external delivery adapter if users need to receive notification records outside the API.
-- Connect Agent 2's validated routing and SLA assignment to automatic monitoring-case registration.
+- Connect the Agent 2 assignment workflow to the new registration endpoint so accepted assignments register automatically.
 - Multi-department parent/child tickets are outside the current one-monitoring-case-per-complaint schema.
 
 ## 9. Source locations

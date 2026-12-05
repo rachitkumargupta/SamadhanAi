@@ -23,6 +23,7 @@ from backend.app.schemas import (
     VerificationReviewContextRead,
     NotificationRead,
     NotificationPage,
+    MonitoringCaseRegistration,
 )
 from backend.app.agents.complaint_analyst import (
     MAX_IMAGE_BYTES,
@@ -37,6 +38,7 @@ from backend.app.security import (
     get_current_independent_verification_reviewer,
     get_current_senior_verification_authority,
     get_current_notification_recipient,
+    get_current_monitoring_registrar,
 )
 from backend.app.agents.monitoring_escalation import (
     AuthorityCandidate,
@@ -66,7 +68,7 @@ from backend.app.services import (
     submit_complaint_with_image,
 )
 from backend.app.config import get_settings
-from backend.app.monitoring import MonitoringRegistrationError, record_resolution_submission
+from backend.app.monitoring import MonitoringRegistrationError, record_resolution_submission, register_monitoring_case
 
 
 router = APIRouter(prefix="/api/v1/complaints", tags=["complaints"])
@@ -196,6 +198,50 @@ def process_monitoring_escalation_job(
     session.commit()
     session.refresh(job)
     return {"record_id": str(job.id), "agent3_output": proposal.model_dump(mode="json")}
+
+
+@monitoring_router.put("/cases/{public_reference}")
+def register_agent3_monitoring_case(
+    public_reference: str = Path(min_length=1, max_length=32),
+    payload: MonitoringCaseRegistration = ...,
+    session: Session = Depends(get_session),
+    actor: Actor = Depends(get_current_monitoring_registrar),
+):
+    """Accept Agent 2's validated assignment and SLA for deterministic monitoring.
+
+    Safe to retry with identical values. A conflicting second assignment is
+    rejected so an upstream reassignment cannot silently reset monitoring state.
+    """
+    complaint = session.scalar(
+        select(Complaint).where(Complaint.public_reference == public_reference).with_for_update()
+    )
+    if complaint is None:
+        raise HTTPException(status_code=404, detail="Complaint was not found.")
+    try:
+        case = register_monitoring_case(
+            session,
+            complaint_id=complaint.id,
+            complaint_reference=complaint.public_reference,
+            jurisdiction_id=payload.jurisdiction_id,
+            department_id=payload.department_id,
+            assigned_officer_subject=payload.assigned_officer_subject,
+            sla_policy_id=payload.sla_policy_id,
+            sla_policy_version=payload.sla_policy_version,
+            sla_deadline_at=payload.sla_deadline_at,
+        )
+        session.commit()
+    except MonitoringRegistrationError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception:
+        session.rollback()
+        raise
+    return {
+        "monitoring_case_id": str(case.id),
+        "complaint_reference": case.complaint_reference,
+        "sla_status": case.sla_status,
+        "sla_deadline_at": case.sla_deadline_at.isoformat(),
+    }
 
 
 @monitoring_router.get("/escalation-jobs/{job_id}")
