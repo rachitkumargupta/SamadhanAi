@@ -23,6 +23,18 @@ class ComplaintCreate(BaseModel):
     location_text: LocationText | None = None
 
 
+class MonitoringCaseRegistration(BaseModel):
+    """Agent 2's validated routing and SLA values for Agent 3 monitoring."""
+    model_config = ConfigDict(extra="forbid")
+
+    jurisdiction_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    department_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    assigned_officer_subject: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    sla_policy_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    sla_policy_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    sla_deadline_at: datetime
+
+
 class ComplaintRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

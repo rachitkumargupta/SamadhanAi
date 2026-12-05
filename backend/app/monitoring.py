@@ -2,9 +2,10 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app.models import MonitoringCase
+from backend.app.models import Complaint, MonitoringCase
 
 
 class MonitoringRegistrationError(ValueError):
@@ -32,15 +33,37 @@ def register_monitoring_case(
         raise MonitoringRegistrationError("SLA deadline must be timezone-aware.")
     if not all((jurisdiction_id, department_id, assigned_officer_subject, sla_policy_id, sla_policy_version)):
         raise MonitoringRegistrationError("Routing and versioned SLA references are required.")
+    complaint = session.get(Complaint, complaint_id)
+    if complaint is None or complaint.public_reference != complaint_reference:
+        raise MonitoringRegistrationError("Complaint ID and public reference do not match an existing complaint.")
+
+    normalized_deadline = sla_deadline_at.astimezone(timezone.utc)
+    case = session.scalar(
+        select(MonitoringCase).where(MonitoringCase.complaint_id == complaint_id).with_for_update()
+    )
+    values = {
+        "complaint_reference": complaint_reference,
+        "jurisdiction_id": jurisdiction_id,
+        "department_id": department_id,
+        "assigned_officer_subject": assigned_officer_subject,
+        "sla_policy_id": sla_policy_id,
+        "sla_policy_version": sla_policy_version,
+        "sla_deadline_at": normalized_deadline,
+    }
+    if case is not None:
+        existing_deadline = case.sla_deadline_at
+        if existing_deadline.tzinfo is None or existing_deadline.utcoffset() is None:
+            existing_deadline = existing_deadline.replace(tzinfo=timezone.utc)
+        if all(
+            (existing_deadline == value if key == "sla_deadline_at" else getattr(case, key) == value)
+            for key, value in values.items()
+        ):
+            return case
+        raise MonitoringRegistrationError("A different monitoring assignment already exists for this complaint.")
+
     case = MonitoringCase(
         complaint_id=complaint_id,
-        complaint_reference=complaint_reference,
-        jurisdiction_id=jurisdiction_id,
-        department_id=department_id,
-        assigned_officer_subject=assigned_officer_subject,
-        sla_policy_id=sla_policy_id,
-        sla_policy_version=sla_policy_version,
-        sla_deadline_at=sla_deadline_at.astimezone(timezone.utc),
+        **values,
         work_status="assigned",
         sla_status="active",
         escalation_status="none",
