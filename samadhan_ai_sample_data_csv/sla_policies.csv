@@ -1,0 +1,4 @@
+﻿policy_id,department_id,severity,response_hours,resolution_hours,is_active
+1,1,HIGH,4,24,True
+2,1,LOW,24,120,True
+3,2,MEDIUM,8,48,True

@@ -1,0 +1,3 @@
+﻿attempt_id,notification_id,attempt_number,provider_response,status,attempted_at
+1,1,1,Demo provider accepted request,SUCCESS,2026-12-02 09:02:00
+2,2,1,Demo SMS delivered,SUCCESS,2026-12-02 11:02:00

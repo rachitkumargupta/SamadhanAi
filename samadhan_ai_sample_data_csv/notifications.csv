@@ -1,0 +1,3 @@
+﻿notification_id,user_id,complaint_id,channel,message,status,created_at
+1,1,1001,EMAIL,Your complaint #1001 has been assigned.,QUEUED,2026-12-02 09:01:00
+2,2,1002,SMS,Work has started on complaint #1002.,SENT,2026-12-02 11:01:00

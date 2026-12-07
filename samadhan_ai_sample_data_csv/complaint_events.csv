@@ -1,0 +1,4 @@
+﻿event_id,complaint_id,actor_user_id,event_type,old_value,new_value,remarks,created_at
+1,1001,1,COMPLAINT_CREATED,,SUBMITTED,Complaint submitted by citizen,2026-12-02 08:30:00
+2,1001,3,STATUS_CHANGED,SUBMITTED,ASSIGNED,Assigned to ward engineer,2026-12-02 09:00:00
+3,1002,3,STATUS_CHANGED,SUBMITTED,IN_PROGRESS,Repair inspection started,2026-12-02 11:00:00

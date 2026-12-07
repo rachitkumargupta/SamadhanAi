@@ -1,0 +1,3 @@
+﻿assignment_id,complaint_id,officer_id,assigned_by,assigned_at,status
+1,1001,1,3,2026-12-02 09:00:00,ACCEPTED
+2,1002,1,3,2026-12-02 10:00:00,ACCEPTED

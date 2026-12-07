@@ -1,0 +1,4 @@
+﻿role_id,role_name,description
+1,CITIZEN,Can submit and track complaints
+2,OFFICER,Can manage assigned complaints
+3,ADMIN,Can manage the platform

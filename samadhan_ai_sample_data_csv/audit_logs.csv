@@ -1,0 +1,3 @@
+﻿audit_id,user_id,action,entity_type,entity_id,details,created_at
+1,1,CREATE,complaints,1001,Citizen created complaint,2026-12-02 08:30:00
+2,3,ASSIGN,complaints,1001,Assigned complaint to officer 1,2026-12-02 09:00:00

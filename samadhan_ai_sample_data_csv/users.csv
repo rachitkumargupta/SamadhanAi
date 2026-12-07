@@ -1,0 +1,4 @@
+﻿user_id,full_name,email,phone,password_hash,created_at
+1,Aarav Sharma,aarav.demo@example.com,9876500001,DEMO_HASH_NOT_FOR_AUTH,2026-12-01 10:00:00
+2,Meera Verma,meera.demo@example.com,9876500002,DEMO_HASH_NOT_FOR_AUTH,2026-12-01 10:05:00
+3,Rohan Patel,rohan.demo@example.com,9876500003,DEMO_HASH_NOT_FOR_AUTH,2026-12-01 10:10:00

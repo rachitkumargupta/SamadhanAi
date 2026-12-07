@@ -1,0 +1,2 @@
+﻿verification_id,complaint_id,user_id,is_verified,feedback,verified_at
+1,1001,1,True,Issue appears resolved after repair.,2026-12-05 10:00:00

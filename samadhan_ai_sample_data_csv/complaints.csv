@@ -1,0 +1,4 @@
+﻿complaint_id,user_id,department_id,ward_id,title,description,category,severity,status,latitude,longitude,address,created_at
+1001,1,1,1,Large pothole near market,A deep pothole is causing traffic and safety issues.,Road Damage,HIGH,ASSIGNED,23.2105,77.434,"Near Arera market, Bhopal",2026-12-02 08:30:00
+1002,2,2,2,Water leakage on main road,Continuous water leakage from a damaged pipeline.,Water Leakage,MEDIUM,IN_PROGRESS,23.233,77.43,"Zone 2, MP Nagar, Bhopal",2026-12-02 09:15:00
+1003,1,1,1,Streetlight not working,Streetlight has been off for three nights.,Streetlight,LOW,SUBMITTED,23.214,77.438,"Near local park, Arera Colony",2026-12-03 19:20:00

@@ -1,0 +1,3 @@
+﻿analysis_id,complaint_id,predicted_category,predicted_severity,confidence,summary,analyzed_at
+1,1001,Road Damage,HIGH,0.96,Road surface damage with potential traffic hazard,2026-12-02 08:35:00
+2,1002,Water Leakage,MEDIUM,0.91,Visible pipeline leakage requiring maintenance,2026-12-02 09:20:00
