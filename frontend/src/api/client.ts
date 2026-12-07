@@ -1,240 +1,96 @@
-import type { 
-  ComplaintRead, 
-  ComplaintSubmissionRead, 
-  ComplaintListPage, 
-  ComplaintEventPage, 
-  ComplaintAnalysisStatusRead, 
-  ComplaintAnalysisReviewPage 
+import type {
+  ComplaintAnalysisReviewPage, ComplaintAnalysisStatusRead, ComplaintEventPage,
+  ComplaintListPage, ComplaintRead, ComplaintSubmissionRead, CitizenVerificationDecisionRead,
 } from '../types';
-import { MOCK_COMPLAINTS, MOCK_ANALYSIS_MAP, MOCK_EVENTS, MOCK_REVIEWS } from './mockData';
 
 class ApiClient {
-  private token: string = '';
-  private useMock: boolean = false;
+  private token = '';
+  setToken(token: string) { this.token = token; }
+  isMockMode() { return false; }
 
-  setToken(token: string) {
-    this.token = token;
+  private headers(extra: Record<string,string> = {}, accessSecret?: string): Record<string,string> {
+    const result: Record<string,string> = { 'X-Correlation-ID': crypto.randomUUID(), ...extra };
+    if (this.token) result.Authorization = `Bearer ${this.token}`;
+    if (accessSecret) result['X-Complaint-Access-Token'] = accessSecret;
+    return result;
+  }
+  private async fetchAuthenticated(path: string, init: RequestInit = {}, accessSecret?: string): Promise<Response> {
+    const headers = new Headers(this.headers(Object.fromEntries(new Headers(init.headers).entries()), accessSecret));
+    const response = await fetch(path, { ...init, headers });
+    if (response.status === 401) {
+      this.token = '';
+      window.dispatchEvent(new Event('samadhan:session-expired'));
+    }
+    return response;
   }
 
-  setMockMode(enabled: boolean) {
-    this.useMock = enabled;
+  private async responseError(response: Response): Promise<Error> {
+    const body = await response.json().catch(() => ({}));
+    const detail = body.detail ?? body.error;
+    return new Error(typeof detail === 'string' ? detail : detail?.message || `Request failed (${response.status})`);
   }
 
-  isMockMode(): boolean {
-    return this.useMock;
+  private async request<T>(path: string, init: RequestInit = {}, accessSecret?: string): Promise<T> {
+    const response = await this.fetchAuthenticated(path, init, accessSecret);
+    if (!response.ok) {
+      throw await this.responseError(response);
+    }
+    return response.status === 204 ? undefined as T : await response.json() as T;
   }
 
-  private getHeaders(extraHeaders: Record<string, string> = {}): Record<string, string> {
-    const headers: Record<string, string> = {
-      'X-Correlation-ID': crypto.randomUUID(),
-      ...extraHeaders,
-    };
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
-    return headers;
+  private async requestEvidence(path: string, notFoundAsNull = false): Promise<string | null> {
+    const response = await this.fetchAuthenticated(path, { cache: 'no-store' });
+    if (response.status === 404 && notFoundAsNull) return null;
+    if (!response.ok) throw await this.responseError(response);
+    return URL.createObjectURL(await response.blob());
   }
 
-  async checkHealth(): Promise<boolean> {
-    try {
-      const res = await fetch('/health/live');
-      return res.ok;
-    } catch {
-      return false;
-    }
+  async checkHealth(): Promise<boolean> { try { return (await fetch('/health/live')).ok; } catch { return false; } }
+
+  async submitComplaint(image: File, description?: string, locationText?: string): Promise<ComplaintSubmissionRead> {
+    const body = new FormData(); body.append('image', image);
+    if (description?.trim()) body.append('description', description.trim());
+    if (locationText?.trim()) body.append('location_text', locationText.trim());
+    return this.request('/api/v1/complaints', { method: 'POST', body });
   }
-
-  async submitComplaint(
-    image: File,
-    description?: string,
-    locationText?: string
-  ): Promise<ComplaintSubmissionRead> {
-    if (this.useMock) {
-      const mockRef = `CMP/2026/${Math.floor(10000 + Math.random() * 90000)}`;
-      const newComplaint: ComplaintSubmissionRead = {
-        public_reference: mockRef,
-        description: description || null,
-        location_text: locationText || null,
-        status: 'SUBMITTED',
-        analysis_status: 'pending',
-        created_at: new Date().toISOString(),
-      };
-      MOCK_COMPLAINTS.unshift({
-        public_reference: mockRef,
-        description: description || null,
-        location_text: locationText || null,
-        status: 'SUBMITTED',
-        created_at: new Date().toISOString(),
-      });
-      return newComplaint;
-    }
-
-    const formData = new FormData();
-    formData.append('image', image);
-    if (description && description.trim()) {
-      formData.append('description', description.trim());
-    }
-    if (locationText && locationText.trim()) {
-      formData.append('location_text', locationText.trim());
-    }
-
-    const res = await fetch('/api/v1/complaints', {
-      method: 'POST',
-      headers: this.getHeaders(),
-      body: formData,
-    });
-
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Failed to submit complaint' }));
-      throw new Error(err.detail?.message || err.detail || 'Upload failed');
-    }
-
-    return await res.json();
+  getComplaints(limit=20, offset=0): Promise<ComplaintListPage> { return this.request(`/api/v1/complaints?limit=${limit}&offset=${offset}`); }
+  getComplaint(ref: string, secret?: string): Promise<ComplaintRead> { return this.request(`/api/v1/complaints/${encodeURIComponent(ref)}`, {}, secret); }
+  getAnalysis(ref: string, secret?: string): Promise<ComplaintAnalysisStatusRead> { return this.request(`/api/v1/complaints/${encodeURIComponent(ref)}/analysis`, {}, secret); }
+  getEvents(ref: string, secret?: string): Promise<ComplaintEventPage> { return this.request(`/api/v1/complaints/${encodeURIComponent(ref)}/events`, {}, secret); }
+  submitVerificationDecision(ref: string, secret: string, decision: 'confirm'|'dispute', reason?: string): Promise<CitizenVerificationDecisionRead> {
+    return this.request(`/api/v1/complaints/${encodeURIComponent(ref)}/verification-decision`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision,reason})}, secret);
   }
-
-  async getComplaints(limit: number = 20, offset: number = 0): Promise<ComplaintListPage> {
-    if (this.useMock) {
-      return {
-        items: MOCK_COMPLAINTS.slice(offset, offset + limit),
-        limit,
-        offset,
-        next_offset: offset + limit < MOCK_COMPLAINTS.length ? offset + limit : null,
-      };
-    }
-
-    const res = await fetch(`/api/v1/complaints?limit=${limit}&offset=${offset}`, {
-      headers: this.getHeaders(),
-    });
-
-    if (!res.ok) {
-      throw new Error('Failed to fetch complaints list');
-    }
-    return await res.json();
+  async getCitizenVerificationProof(ref: string, secret: string): Promise<string|null> {
+    try { const response=await fetch(`/api/v1/complaints/${encodeURIComponent(ref)}/verification-proof`,{headers:this.headers({},secret),cache:'no-store'}); if(!response.ok)return null; return URL.createObjectURL(await response.blob()); } catch { return null; }
   }
-
-  async getComplaint(publicReference: string): Promise<ComplaintRead> {
-    if (this.useMock) {
-      const found = MOCK_COMPLAINTS.find(c => c.public_reference === publicReference);
-      if (found) return found;
-      return {
-        public_reference: publicReference,
-        description: 'Civic issue recorded by citizen',
-        location_text: 'Ward 12, Municipal Zone',
-        status: 'IN_PROGRESS',
-        created_at: new Date().toISOString(),
-      };
-    }
-
-    const res = await fetch(`/api/v1/complaints/${encodeURIComponent(publicReference)}`, {
-      headers: this.getHeaders(),
-    });
-
-    if (!res.ok) {
-      throw new Error(`Complaint ${publicReference} not found`);
-    }
-    return await res.json();
+  getReviewQueue(limit=20,offset=0): Promise<ComplaintAnalysisReviewPage> { return this.request(`/api/v1/staff/complaint-analysis/reviews?limit=${limit}&offset=${offset}`); }
+  getReviewImageUrl(ref: string): Promise<string|null> {
+    return this.requestEvidence(`/api/v1/staff/complaint-analysis/reviews/${encodeURIComponent(ref)}/image`, true);
   }
-
-  async getAnalysis(publicReference: string): Promise<ComplaintAnalysisStatusRead> {
-    if (this.useMock) {
-      const existing = MOCK_ANALYSIS_MAP[publicReference];
-      if (existing) return existing;
-      return {
-        public_reference: publicReference,
-        status: 'completed',
-        run_id: 'mock_run_1',
-        human_review_required: false,
-        result: {
-          schema_version: '1.1',
-          outcome: 'completed',
-          category: 'roads_potholes',
-          severity_recommendation: 'high',
-          priority_recommendation: 'high',
-          confidence_level: 'high',
-          possible_multi_department: false,
-          human_review_recommended: false,
-          human_review_reasons: [],
-          visible_evidence: ['Severe road crater with water logging and gravel erosion'],
-          facts: ['Asphalt deterioration in active lane'],
-          inferences: ['Accident hazard for two-wheelers'],
-          uncertainty: [],
-          missing_information: [],
-          contradictory_information: [],
-          priority_factors: []
-        }
-      };
-    }
-
-    const res = await fetch(`/api/v1/complaints/${encodeURIComponent(publicReference)}/analysis`, {
-      headers: this.getHeaders(),
-    });
-
-    if (!res.ok) {
-      throw new Error('Analysis not ready or not found');
-    }
-    return await res.json();
-  }
-
-  async getEvents(publicReference: string): Promise<ComplaintEventPage> {
-    if (this.useMock) {
-      const events = MOCK_EVENTS[publicReference] || [
-        {
-          event_type: 'Grievance submitted by citizen',
-          occurred_at: new Date(Date.now() - 3600 * 1000 * 2).toISOString(),
-        },
-        {
-          event_type: 'Agent 1 AI Analysis finished',
-          occurred_at: new Date(Date.now() - 3600 * 1000 * 1.9).toISOString(),
-        }
-      ];
-      return { items: events, limit: 50, offset: 0, next_offset: null };
-    }
-
-    const res = await fetch(`/api/v1/complaints/${encodeURIComponent(publicReference)}/events`, {
-      headers: this.getHeaders(),
-    });
-
-    if (!res.ok) {
-      throw new Error('Failed to fetch events');
-    }
-    return await res.json();
-  }
-
-  async getReviewQueue(limit: number = 20, offset: number = 0): Promise<ComplaintAnalysisReviewPage> {
-    if (this.useMock) {
-      return {
-        items: MOCK_REVIEWS,
-        limit,
-        offset,
-        next_offset: null,
-      };
-    }
-
-    const res = await fetch(`/api/v1/staff/complaint-analysis/reviews?limit=${limit}&offset=${offset}`, {
-      headers: this.getHeaders(),
-    });
-
-    if (!res.ok) {
-      throw new Error('Failed to fetch review queue');
-    }
-    return await res.json();
-  }
-
-  async getReviewImageUrl(publicReference: string): Promise<string | null> {
-    if (this.useMock) {
-      return null;
-    }
-    try {
-      const res = await fetch(`/api/v1/staff/complaint-analysis/reviews/${encodeURIComponent(publicReference)}/image`, {
-        headers: this.getHeaders(),
-      });
-      if (!res.ok) return null;
-      const blob = await res.blob();
-      return URL.createObjectURL(blob);
-    } catch {
-      return null;
-    }
-  }
+  getStaffProfile() { return this.request<{staff_id:string;role:string;capabilities:string[];scopes:Array<{scope_type:string;jurisdiction_id:string;ward_id?:string|null;department_id?:string|null}>}>('/api/v1/staff/me'); }
+  getAnalysisReviewQueue() { return this.request<{items:any[]}>('/api/v1/staff/complaint-analysis/reviews'); }
+  decideAnalysisReview(ref:string,decision:string,reason:string) { return this.request(`/api/v1/staff/complaint-analysis/reviews/${encodeURIComponent(ref)}/decision`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({decision,reason})}); }
+  getRoutingQueue() { return this.request<{items:any[]}>('/api/v1/staff/routing-proposals'); }
+  getRoutingReferences(jurisdictionId:string,departmentId?:string) { const q=new URLSearchParams({jurisdiction_id:jurisdictionId});if(departmentId)q.set('department_id',departmentId);return this.request<any>(`/api/v1/staff/routing-references?${q}`); }
+  decideRouting(id:string,issueId:string,decision:'approve'|'reject',reason:string) { return this.request(`/api/v1/staff/routing-proposals/${id}/decision`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({issue_id:issueId,decision,reason})}); }
+  assignRouting(id:string,payload:Record<string,string>) { return this.request(`/api/v1/staff/routing-proposals/${id}/assign`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); }
+  getOfficerWorklist() { return this.request<{items:any[]}>('/api/v1/staff/officer/complaints'); }
+  getOfficerDetail(ref:string) { return this.request<any>(`/api/v1/staff/officer/complaints/${encodeURIComponent(ref)}`); }
+  submitResolutionProof(ref:string,image:File) { const body=new FormData();body.append('image',image);return this.request(`/api/v1/staff/complaints/${encodeURIComponent(ref)}/resolution-proof`,{method:'POST',body}); }
+  getVerificationQueue() { return this.request<{items:any[]}>('/api/v1/staff/verification-reviews'); }
+  getVerificationDetail(ref:string) { return this.request<any>(`/api/v1/staff/verification-reviews/${encodeURIComponent(ref)}`); }
+  decideVerification(ref:string,outcome:'confirm_completed'|'return_for_work',reason:string) { return this.request(`/api/v1/staff/verification-reviews/${encodeURIComponent(ref)}/decision`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({outcome,reason})}); }
+  async getStaffEvidence(path:string):Promise<string> { return (await this.requestEvidence(path))!; }
+  getNotifications() { return this.request<{items:any[]}>('/api/v1/notifications'); }
+  getEscalationQueue() { return this.request<{items:any[]}>('/api/v1/staff/monitoring/escalation-jobs'); }
+  markNotificationRead(id:string) { return this.request(`/api/v1/notifications/${id}/read`,{method:'PATCH'}); }
+  getStaffPrincipals() { return this.request<{items:any[]}>('/api/v1/staff/admin/principals'); }
+  createStaffPrincipal(payload:Record<string,unknown>) { return this.request('/api/v1/staff/admin/principals',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); }
+  setStaffPrincipal(id:string,active:boolean,reason:string) { return this.request(`/api/v1/staff/admin/principals/${id}`,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({active,reason})}); }
+  grantStaffCapability(id:string,capability:string,reason:string) { return this.request(`/api/v1/staff/admin/principals/${id}/grants`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({capability,reason})}); }
+  revokeStaffCapability(id:string,grantId:string,reason:string) { return this.request(`/api/v1/staff/admin/principals/${id}/grants/${grantId}?reason=${encodeURIComponent(reason)}`,{method:'DELETE'}); }
+  addStaffScope(id:string,scope:Record<string,unknown>,reason:string) { const query=new URLSearchParams({reason});return this.request(`/api/v1/staff/admin/principals/${id}/scopes?${query}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(scope)}); }
+  revokeStaffScope(id:string,scopeId:string,reason:string) { const query=new URLSearchParams({reason});return this.request(`/api/v1/staff/admin/principals/${id}/scopes/${scopeId}?${query}`,{method:'DELETE'}); }
+  getStaffAudit() { return this.request<{items:any[]}>('/api/v1/staff/admin/audit'); }
 }
-
 export const api = new ApiClient();

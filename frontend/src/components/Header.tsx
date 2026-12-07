@@ -1,6 +1,6 @@
 import React from 'react';
 import { useAuth } from '../context/AuthContext';
-import { Moon, Sun, Database, CheckCircle } from 'lucide-react';
+import { Moon, Sun } from 'lucide-react';
 
 interface HeaderProps {
   currentTab: string;
@@ -15,7 +15,7 @@ export const Header: React.FC<HeaderProps> = ({
   isDark,
   onToggleTheme,
 }) => {
-  const { role, switchRole, isMockMode, toggleMockMode } = useAuth();
+  const { session } = useAuth();
 
   return (
     <>
@@ -29,28 +29,7 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           <div className="flex items-center gap-4">
-            {/* Mode Indicator & Switcher */}
-            <button
-              onClick={toggleMockMode}
-              className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[11px] font-bold border transition ${
-                isMockMode
-                  ? 'bg-amber-100 dark:bg-amber-950/50 text-amber-900 dark:text-amber-300 border-amber-300 dark:border-amber-700'
-                  : 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-900 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
-              }`}
-              title="Click to toggle between real FastAPI backend and demo mock mode"
-            >
-              {isMockMode ? (
-                <>
-                  <Database className="w-3 h-3 text-amber-600" />
-                  <span>Mode: Mock Demo (Click for Live)</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle className="w-3 h-3 text-emerald-600" />
-                  <span>Mode: Live API (Port 8000)</span>
-                </>
-              )}
-            </button>
+            <span className="text-xs">{session ? 'Staff session active' : 'Citizen access'}</span>
 
             {/* Dark / Light Mode Toggle */}
             <button
@@ -89,36 +68,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           </div>
 
-          {/* Quick Role Switcher */}
-          <div className="flex items-center gap-2 text-xs">
-            <span className="text-slate-300 font-medium">Switch Portal:</span>
-            <button
-              onClick={() => {
-                switchRole('citizen');
-                onTabChange('lodge');
-              }}
-              className={`px-3 py-1.5 font-bold rounded text-xs transition ${
-                role === 'citizen'
-                  ? 'bg-amber-500 text-slate-950 shadow-sm'
-                  : 'bg-white/10 hover:bg-white/20 text-white border border-white/20'
-              }`}
-            >
-              Citizen Portal
-            </button>
-            <button
-              onClick={() => {
-                switchRole('officer');
-                onTabChange('officer');
-              }}
-              className={`px-3 py-1.5 font-bold rounded text-xs transition ${
-                role === 'officer'
-                  ? 'bg-amber-500 text-slate-950 shadow-sm'
-                  : 'bg-white/10 hover:bg-white/20 text-white border border-white/20'
-              }`}
-            >
-              Officer Portal
-            </button>
-          </div>
+          <button onClick={() => onTabChange('staff')} className="rounded border border-white/40 px-3 py-2 text-sm">{session ? 'Staff workspace' : 'Staff sign-in'}</button>
         </div>
       </header>
 
@@ -153,20 +103,8 @@ export const Header: React.FC<HeaderProps> = ({
                 : 'border-transparent hover:bg-black/10 text-white'
             }`}
           >
-            My Grievance History
+            Track with Access Secret
           </button>
-          {role === 'officer' && (
-            <button
-              onClick={() => onTabChange('officer')}
-              className={`px-6 py-3 border-b-2 transition ${
-                currentTab === 'officer'
-                  ? 'border-amber-400 bg-black/20 font-bold text-amber-300'
-                  : 'border-transparent hover:bg-black/10 text-white'
-              }`}
-            >
-              Officer Review Queue
-            </button>
-          )}
         </div>
       </nav>
     </>

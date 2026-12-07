@@ -3,12 +3,14 @@ import { AuthProvider } from './context/AuthContext';
 import { Header } from './components/Header';
 import { LodgeGrievancePage } from './pages/LodgeGrievancePage';
 import { GrievanceStatusPage } from './pages/GrievanceStatusPage';
-import { OfficerReviewPage } from './pages/OfficerReviewPage';
+import { StaffPortalPage } from './pages/StaffPortalPage';
 import { GrievanceHistoryPage } from './pages/GrievanceHistoryPage';
+import type { ComplaintSubmissionRead } from './types';
 
 export function AppContent() {
-  const [currentTab, setCurrentTab] = useState<'lodge' | 'status' | 'history' | 'officer'>('lodge');
-  const [trackedReference, setTrackedReference] = useState<string>('CMP/2026/08912');
+  const [currentTab, setCurrentTab] = useState<'lodge' | 'status' | 'history' | 'staff'>('lodge');
+  const [trackedReference, setTrackedReference] = useState<string>('');
+  const [trackingSecret, setTrackingSecret] = useState<string>('');
   const [isDark, setIsDark] = useState<boolean>(false);
 
   useEffect(() => {
@@ -27,13 +29,15 @@ export function AppContent() {
     }
   };
 
-  const handleComplaintSubmitted = (newReference: string) => {
-    setTrackedReference(newReference);
+  const handleComplaintSubmitted = (submission: ComplaintSubmissionRead) => {
+    setTrackedReference(submission.public_reference);
+    setTrackingSecret(submission.access_secret || '');
     setCurrentTab('status');
   };
 
-  const handleSelectFromHistory = (ref: string) => {
+  const handleSelectFromHistory = (ref: string, secret: string) => {
     setTrackedReference(ref);
+    setTrackingSecret(secret);
     setCurrentTab('status');
   };
 
@@ -52,16 +56,14 @@ export function AppContent() {
         )}
 
         {currentTab === 'status' && (
-          <GrievanceStatusPage initialReference={trackedReference} />
+          <GrievanceStatusPage initialReference={trackedReference} initialAccessSecret={trackingSecret} />
         )}
 
         {currentTab === 'history' && (
           <GrievanceHistoryPage onSelectComplaint={handleSelectFromHistory} />
         )}
 
-        {currentTab === 'officer' && (
-          <OfficerReviewPage />
-        )}
+        {currentTab === 'staff' && <StaffPortalPage />}
       </main>
 
       <footer className="bg-slate-200 dark:bg-slate-900 border-t border-slate-300 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 py-6 px-6 transition-colors">

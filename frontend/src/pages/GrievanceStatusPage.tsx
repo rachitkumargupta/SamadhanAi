@@ -5,40 +5,51 @@ import type {
   ComplaintAnalysisStatusRead, 
   ComplaintEventRead 
 } from '../types';
-import { Search, Loader2 } from 'lucide-react';
+import { Search, Loader2, Copy, Check } from 'lucide-react';
 
 interface GrievanceStatusPageProps {
   initialReference?: string;
+  initialAccessSecret?: string;
 }
 
 export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
-  initialReference = 'CMP/2026/08912'
+  initialReference = '',
+  initialAccessSecret = '',
 }) => {
   const [reference, setReference] = useState(initialReference);
   const [searchInput, setSearchInput] = useState(initialReference);
+  const [accessSecret, setAccessSecret] = useState(initialAccessSecret);
+  const [secretInput, setSecretInput] = useState(initialAccessSecret);
 
   const [complaint, setComplaint] = useState<ComplaintRead | null>(null);
   const [analysisStatus, setAnalysisStatus] = useState<ComplaintAnalysisStatusRead | null>(null);
+  const [verificationProofUrl, setVerificationProofUrl] = useState<string | null>(null);
   const [events, setEvents] = useState<ComplaintEventRead[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmedClosed, setConfirmedClosed] = useState(false);
   const [disputed, setDisputed] = useState(false);
+  const [decisionReason, setDecisionReason] = useState('');
+  const [decisionMessage, setDecisionMessage] = useState<string | null>(null);
+  const [secretCopied, setSecretCopied] = useState(false);
 
-  const loadData = async (ref: string) => {
-    if (!ref.trim()) return;
+  const loadData = async (ref: string, secret: string) => {
+    if (!ref.trim() || (!secret.trim() && !api.isMockMode())) return;
     try {
       setLoading(true);
       setError(null);
+      setVerificationProofUrl(null);
       const [comp, evt] = await Promise.all([
-        api.getComplaint(ref),
-        api.getEvents(ref).catch(() => ({ items: [] }))
+        api.getComplaint(ref, secret),
+        api.getEvents(ref, secret).catch(() => ({ items: [] }))
       ]);
       setComplaint(comp);
       setEvents(evt.items);
+      const proofUrl = await api.getCitizenVerificationProof(ref, secret);
+      setVerificationProofUrl(proofUrl);
 
       try {
-        const analysis = await api.getAnalysis(ref);
+        const analysis = await api.getAnalysis(ref, secret);
         setAnalysisStatus(analysis);
       } catch {
         setAnalysisStatus(null);
@@ -51,8 +62,8 @@ export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
   };
 
   useEffect(() => {
-    loadData(reference);
-  }, [reference]);
+    loadData(reference, accessSecret);
+  }, [reference, accessSecret]);
 
   useEffect(() => {
     if (!complaint || !analysisStatus) return;
@@ -60,9 +71,9 @@ export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
 
     const timer = setInterval(async () => {
       try {
-        const updated = await api.getAnalysis(reference);
+        const updated = await api.getAnalysis(reference, accessSecret);
         setAnalysisStatus(updated);
-        if (updated.status === 'completed' || updated.status === 'failed') {
+        if (updated.status === 'succeeded' || updated.status === 'completed' || updated.status === 'failed') {
           clearInterval(timer);
         }
       } catch {
@@ -71,12 +82,37 @@ export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
     }, 2500);
 
     return () => clearInterval(timer);
-  }, [analysisStatus?.status, reference, complaint]);
+  }, [analysisStatus?.status, reference, accessSecret, complaint]);
+
+  useEffect(() => () => {
+    if (verificationProofUrl) URL.revokeObjectURL(verificationProofUrl);
+  }, [verificationProofUrl]);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    if (searchInput.trim()) {
+    if (searchInput.trim() && (secretInput.trim() || api.isMockMode())) {
       setReference(searchInput.trim());
+      setAccessSecret(secretInput.trim());
+    }
+  };
+
+  const submitDecision = async (decision: 'confirm' | 'dispute') => {
+    if (!accessSecret && !api.isMockMode()) {
+      setDecisionMessage('Enter the complaint access secret before submitting a decision.');
+      return;
+    }
+    if (decision === 'dispute' && !decisionReason.trim()) {
+      setDecisionMessage('Please provide a reason for disputing the resolution.');
+      return;
+    }
+    try {
+      const result = await api.submitVerificationDecision(reference, accessSecret, decision, decisionReason.trim() || undefined);
+      setDecisionMessage(result.message);
+      setConfirmedClosed(decision === 'confirm');
+      setDisputed(decision === 'dispute');
+      await loadData(reference, accessSecret);
+    } catch (err: any) {
+      setDecisionMessage(err.message || 'The decision could not be submitted.');
     }
   };
 
@@ -107,17 +143,27 @@ export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
       
       {/* Search Bar */}
       <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 p-4 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
-        <form onSubmit={handleSearch} className="flex-1 flex gap-2 w-full">
+        <form onSubmit={handleSearch} className="flex-1 flex flex-col sm:flex-row gap-2 w-full">
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
             <input
               type="text"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Enter Grievance Registration Number (e.g. CMP/2026/08912)..."
+              placeholder="Complaint reference"
               className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-400 dark:border-slate-600 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-700 font-mono"
             />
           </div>
+          <input
+            type="password"
+            value={secretInput}
+            onChange={(e) => setSecretInput(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            aria-label="Complaint access secret"
+            placeholder="Access secret"
+            className="sm:w-64 bg-slate-50 dark:bg-slate-800 border border-slate-400 dark:border-slate-600 px-3 py-2 text-xs font-mono"
+          />
           <button
             type="submit"
             className="px-6 py-2 bg-[#0b2545] hover:bg-[#134074] text-white text-xs font-bold uppercase tracking-wider"
@@ -130,6 +176,31 @@ export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
           Viewing Record: <strong className="font-mono text-slate-800 dark:text-slate-200">{reference}</strong>
         </div>
       </div>
+
+      {initialAccessSecret && (
+        <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 p-4 text-xs">
+          <p className="font-bold text-amber-950 dark:text-amber-200">Save your one-time complaint access secret</p>
+          <p className="mt-1 text-amber-900 dark:text-amber-300">It is shown only in this submission response and is not stored in browser storage. Anyone with this secret and the complaint reference can access this complaint.</p>
+          <div className="mt-3 flex flex-col sm:flex-row gap-2">
+            <code className="break-all flex-1 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 p-3 select-all">{initialAccessSecret}</code>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(initialAccessSecret);
+                  setSecretCopied(true);
+                } catch {
+                  setDecisionMessage('Clipboard access failed. Select and copy the secret manually.');
+                }
+              }}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-amber-700 text-white font-bold"
+            >
+              {secretCopied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+              {secretCopied ? 'Copied' : 'Copy secret'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {loading && !complaint && (
         <div className="p-12 text-center text-xs text-slate-500 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700">
@@ -335,10 +406,17 @@ export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
                   When work is completed by the department, you have 48 hours to inspect and either confirm resolution or lodge an independent dispute.
                 </p>
               </div>
+              {verificationProofUrl && (
+                <img
+                  src={verificationProofUrl}
+                  alt="Resolution proof submitted by the assigned officer"
+                  className="max-h-64 max-w-full border border-amber-400 object-contain"
+                />
+              )}
               <div className="flex gap-3 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setConfirmedClosed(true)}
+                  onClick={() => submitDecision('confirm')}
                   disabled={confirmedClosed}
                   className="px-5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs uppercase shadow-sm transition disabled:opacity-50"
                 >
@@ -346,14 +424,25 @@ export const GrievanceStatusPage: React.FC<GrievanceStatusPageProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDisputed(true)}
+                  onClick={() => submitDecision('dispute')}
                   disabled={disputed}
                   className="px-5 py-2 bg-white dark:bg-slate-800 border border-slate-400 dark:border-slate-600 text-slate-800 dark:text-slate-200 font-bold text-xs uppercase shadow-sm transition disabled:opacity-50"
                 >
                   {disputed ? 'Dispute Lodged' : 'Lodge Dispute'}
                 </button>
               </div>
+              {!confirmedClosed && !disputed && (
+                <input
+                  value={decisionReason}
+                  onChange={(event) => setDecisionReason(event.target.value)}
+                  maxLength={2000}
+                  placeholder="Reason required if disputing"
+                  aria-label="Reason for disputing resolution"
+                  className="w-full md:max-w-xs bg-white dark:bg-slate-800 border border-slate-400 dark:border-slate-600 px-3 py-2 text-xs"
+                />
+              )}
             </div>
+            {decisionMessage && <p role="status" className="px-6 pb-4 text-xs text-slate-700 dark:text-slate-300">{decisionMessage}</p>}
 
           </div>
         </>

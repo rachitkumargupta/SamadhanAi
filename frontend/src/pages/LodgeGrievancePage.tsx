@@ -2,15 +2,16 @@ import React, { useState } from 'react';
 import { PhotoUpload } from '../components/PhotoUpload';
 import { LocationPicker } from '../components/LocationPicker';
 import { api } from '../api/client';
+import type { ComplaintSubmissionRead } from '../types';
 import { Loader2, AlertCircle } from 'lucide-react';
 
 interface LodgeGrievancePageProps {
-  onSubmitted: (reference: string) => void;
+  onSubmitted: (submission: ComplaintSubmissionRead) => void;
 }
 
 export const LodgeGrievancePage: React.FC<LodgeGrievancePageProps> = ({ onSubmitted }) => {
   const [photo, setPhoto] = useState<File | null>(null);
-  const [locationText, setLocationText] = useState('Ring Road, Near City Hospital Gate 2, Ward 12');
+  const [locationText, setLocationText] = useState('');
   const [description, setDescription] = useState(
     'A severe crater pothole has opened up on the main road opposite City Hospital Gate 2. Stagnant rainwater causes two-wheeler skids and traffic slowdown.'
   );
@@ -32,7 +33,7 @@ export const LodgeGrievancePage: React.FC<LodgeGrievancePageProps> = ({ onSubmit
       setSubmitting(true);
       setError(null);
       const res = await api.submitComplaint(photo, description, locationText);
-      onSubmitted(res.public_reference);
+      onSubmitted(res);
     } catch (err: any) {
       setError(err.message || 'Failed to register grievance. Please try again.');
     } finally {
@@ -77,6 +78,9 @@ export const LodgeGrievancePage: React.FC<LodgeGrievancePageProps> = ({ onSubmit
                 locationText={locationText}
                 onChange={setLocationText}
               />
+              <p className="-mt-4 text-[11px] text-slate-500 dark:text-slate-400">
+                Project demo: enter the exact synthetic ward alias <b>Ward 01 Civic Center</b> to use the seeded demonstration municipality. For an ordinary report, enter the actual incident location.
+              </p>
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">

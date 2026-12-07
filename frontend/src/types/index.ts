@@ -2,6 +2,8 @@ export interface ComplaintRead {
   public_reference: string;
   description: string | null;
   location_text: string | null;
+  jurisdiction_id?: string | null;
+  ward_id?: string | null;
   status: string;
   created_at: string;
 }
@@ -10,9 +12,21 @@ export interface ComplaintSubmissionRead {
   public_reference: string;
   description: string | null;
   location_text: string | null;
+  jurisdiction_id?: string | null;
+  ward_id?: string | null;
   status: string;
   analysis_status: string;
   created_at: string;
+  /** Returned once by the live API; absent in mock mode. */
+  access_secret?: string;
+}
+
+export interface CitizenVerificationDecisionRead {
+  public_reference: string;
+  work_status: string;
+  verification_status: string;
+  action: string;
+  message: string;
 }
 
 export interface ComplaintListPage {
@@ -68,7 +82,7 @@ export interface ComplaintAnalysis {
 
 export interface ComplaintAnalysisStatusRead {
   public_reference: string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'succeeded' | 'completed' | 'failed';
   run_id?: string | null;
   result?: ComplaintAnalysis | null;
   human_review_required: boolean;
