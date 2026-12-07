@@ -1,0 +1,167 @@
+{
+  "dataset_id": "SAMADHAN-SYNTHETIC-MUNICIPAL-DEMO-v1",
+  "synthetic_notice": "SYNTHETIC DEMO ONLY: fictional reference data, not an official municipal record or policy.",
+  "source_reference": "SYNTHETIC DEMO ONLY: Samadhan evaluator dataset v1",
+  "jurisdiction": {
+    "jurisdiction_id": "SAMADHAN-DEMO-MUNICIPALITY",
+    "display_name": "Samadhan Demonstration Municipality",
+    "timezone_name": "Asia/Kolkata"
+  },
+  "wards": [
+    {
+      "ward_id": "SAMADHAN-DEMO-WARD-01",
+      "display_name": "Ward 01 — Civic Center",
+      "aliases": [
+        "Samadhan Demo Municipality Ward 01",
+        "Ward 01 Civic Center",
+        "Demo Civic Center"
+      ]
+    },
+    {
+      "ward_id": "SAMADHAN-DEMO-WARD-02",
+      "display_name": "Ward 02 — Riverbank",
+      "aliases": [
+        "Samadhan Demo Municipality Ward 02",
+        "Ward 02 Riverbank",
+        "Demo Riverbank"
+      ]
+    },
+    {
+      "ward_id": "SAMADHAN-DEMO-WARD-03",
+      "display_name": "Ward 03 — Market",
+      "aliases": [
+        "Samadhan Demo Municipality Ward 03",
+        "Ward 03 Market",
+        "Demo Market"
+      ]
+    },
+    {
+      "ward_id": "SAMADHAN-DEMO-WARD-04",
+      "display_name": "Ward 04 — East Grid",
+      "aliases": [
+        "Samadhan Demo Municipality Ward 04",
+        "Ward 04 East Grid",
+        "Demo East Grid"
+      ]
+    }
+  ],
+  "departments": [
+    {
+      "department_id": "DEMO_ROADS",
+      "display_name": "Demonstration Roads and Public Works Department",
+      "officers": [
+        "demo:officer:roads-01",
+        "demo:officer:roads-02"
+      ],
+      "sla_seconds": 259200
+    },
+    {
+      "department_id": "DEMO_DRAINAGE",
+      "display_name": "Demonstration Drainage and Sewerage Department",
+      "officers": [
+        "demo:officer:drainage-01",
+        "demo:officer:drainage-02"
+      ],
+      "sla_seconds": 172800
+    },
+    {
+      "department_id": "DEMO_SANITATION",
+      "display_name": "Demonstration Sanitation and Waste Department",
+      "officers": [
+        "demo:officer:sanitation-01",
+        "demo:officer:sanitation-02"
+      ],
+      "sla_seconds": 86400
+    },
+    {
+      "department_id": "DEMO_WATER",
+      "display_name": "Demonstration Water Supply Department",
+      "officers": [
+        "demo:officer:water-01",
+        "demo:officer:water-02"
+      ],
+      "sla_seconds": 172800
+    },
+    {
+      "department_id": "DEMO_ELECTRICAL",
+      "display_name": "Demonstration Electrical Infrastructure Department",
+      "officers": [
+        "demo:officer:electrical-01",
+        "demo:officer:electrical-02"
+      ],
+      "sla_seconds": 86400
+    }
+  ],
+  "escalation_authorities": [
+    {
+      "subject": "demo:senior:roads-01",
+      "display_name": "Demo ROADS Senior Authority",
+      "department_id": "DEMO_ROADS",
+      "escalation_level": 1
+    },
+    {
+      "subject": "demo:senior:roads-02",
+      "display_name": "Demo ROADS Escalation Authority",
+      "department_id": "DEMO_ROADS",
+      "escalation_level": 2
+    },
+    {
+      "subject": "demo:senior:drainage-01",
+      "display_name": "Demo DRAINAGE Senior Authority",
+      "department_id": "DEMO_DRAINAGE",
+      "escalation_level": 1
+    },
+    {
+      "subject": "demo:senior:drainage-02",
+      "display_name": "Demo DRAINAGE Escalation Authority",
+      "department_id": "DEMO_DRAINAGE",
+      "escalation_level": 2
+    },
+    {
+      "subject": "demo:senior:sanitation-01",
+      "display_name": "Demo SANITATION Senior Authority",
+      "department_id": "DEMO_SANITATION",
+      "escalation_level": 1
+    },
+    {
+      "subject": "demo:senior:sanitation-02",
+      "display_name": "Demo SANITATION Escalation Authority",
+      "department_id": "DEMO_SANITATION",
+      "escalation_level": 2
+    },
+    {
+      "subject": "demo:senior:water-01",
+      "display_name": "Demo WATER Senior Authority",
+      "department_id": "DEMO_WATER",
+      "escalation_level": 1
+    },
+    {
+      "subject": "demo:senior:water-02",
+      "display_name": "Demo WATER Escalation Authority",
+      "department_id": "DEMO_WATER",
+      "escalation_level": 2
+    },
+    {
+      "subject": "demo:senior:electrical-01",
+      "display_name": "Demo ELECTRICAL Senior Authority",
+      "department_id": "DEMO_ELECTRICAL",
+      "escalation_level": 1
+    },
+    {
+      "subject": "demo:senior:electrical-02",
+      "display_name": "Demo ELECTRICAL Escalation Authority",
+      "department_id": "DEMO_ELECTRICAL",
+      "escalation_level": 2
+    }
+  ],
+  "independent_reviewers": [
+    {
+      "subject": "demo:reviewer:01",
+      "display_name": "Demo Independent Reviewer 01"
+    },
+    {
+      "subject": "demo:reviewer:02",
+      "display_name": "Demo Independent Reviewer 02"
+    }
+  ]
+}
