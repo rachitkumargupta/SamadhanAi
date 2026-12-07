@@ -6,7 +6,7 @@ The target has exactly three core agents: Complaint Analyst, Resolution & Routin
 
 ## Current implementation status
 
-The backend has authenticated image-first intake, normalized private local media storage, durable asynchronous Complaint Analyst processing, and owner-scoped tracking. The Agent 3 slice now includes assigned-officer resolution-proof upload and protected proof viewing; it changes the complaint to `resolved_pending_verification` without closing it. Citizen confirmation/dispute, senior-authority dispute review, and independent-review decisions are now represented in the Agent 3 API. Automatic SLA-case registration, frontend notification screens, external notification delivery, and production storage remain incomplete. Current environment and endpoints are listed in [backend README](backend/README.md).
+The backend implements anonymous image-first complaint intake, durable Agent 1 analysis followed by Agent 2 provisional routing, parent/child persistence, staff-authorized assignment, Agent 3 monitoring, officer proof submission, citizen verification, independent review, and in-app notifications. The React staff workspace is connected to the protected workflows. The local PostgreSQL database is migrated and contains labelled synthetic evaluator references; an existing system administrator principal is bootstrapped. Separate operational demo identities still need real Supabase Auth users and Samadhan-side provisioning. Automated tests and a production frontend build pass, but live browser login, actual Gemini image inference, and one complete end-to-end browser journey have not yet been verified. The current orchestration uses PostgreSQL-backed workers, not LangGraph. Official municipal policy approval, external notification delivery, and production media storage remain outside the college demo setup. See [backend setup and workflow](backend/README.md), [demo staff setup](DEMO_STAFF_SETUP.md), and [staff identity decision](docs/decisions/ADR-003-staff-identity.md).
 
 ## Documentation
 
@@ -24,4 +24,4 @@ The backend has authenticated image-first intake, normalized private local media
 
 ## Setup and contribution
 
-See [backend setup instructions](backend/README.md) and [contribution guidelines](CONTRIBUTING.md). Do not commit secrets, real complaint data, or database dumps. Label demo policy data as non-official. Update requirements and architecture when decisions change, and distinguish implemented behavior from the target blueprint.
+See [backend setup instructions](backend/README.md), the [college demonstration runbook](DEMO_RUNBOOK.md), [demo staff setup](DEMO_STAFF_SETUP.md), and [contribution guidelines](CONTRIBUTING.md). Do not commit secrets, real complaint data, or database dumps. Label demo policy data as non-official. Update requirements and architecture when decisions change, and distinguish implemented behavior from the target blueprint.

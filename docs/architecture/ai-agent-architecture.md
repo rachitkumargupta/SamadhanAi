@@ -1,6 +1,6 @@
 # AI agent architecture and contracts
 
-**Status:** Target architecture from the supplied blueprint. Complaint Analyst intake, durable execution, typed result persistence, and a configurable provisional MVP analysis framework are implemented. Municipal policy/provider approvals, production media controls, evaluation acceptance, and the other two agents remain open.<br>
+**Status:** This document records the target contracts and architecture. Complaint Analyst intake/persistence, Agent 2 durable provisional routing proposals with gated assignment, and Agent 3 deterministic monitoring/event-triggered escalation and verification are implemented. The current implementation uses PostgreSQL-backed workers; it does not use LangGraph. Local synthetic jurisdiction/reference data is loaded for evaluation, while official municipal policy/reference approval, live provider/browser acceptance, production media controls, and remaining policy decisions remain open.<br>
 **Related:** [Master implementation blueprint](implementation-blueprint.md)
 
 ## 1. Design rules
@@ -54,7 +54,7 @@ Do not accept free-form prose as the sole machine-readable decision. The final s
 **Forbidden actions:** edit complaint, request information directly, contact citizen, reject/merge/close, assign work, or claim facts absent from input. Duplicate detection is outside MVP.<br>
 **Human review:** required for unclear/unsafe images, uncertain classification, conflicting context, high-impact issue, or policy-defined cases.
 
-**Implementation status:** `backend/app/agents/complaint_analyst.py` implements the typed proposal contract, image decode/normalization, taxonomy validation, deterministic provisional priority assessment, conservative hazard/uncertainty review, and an OpenAI Responses development adapter. Authenticated multipart intake persists a private normalized image and durable analysis job; a worker claims jobs, records attempts, and persists proposals; owner-scoped status and capability-protected staff review-queue/image endpoints are implemented. Municipal policy approval, reviewer capability issuance/scoping and dispositions, production media controls, evaluation acceptance, and the other agents remain open.
+**Implementation status:** `backend/app/agents/complaint_analyst.py` implements the typed proposal contract, image decode/normalization, taxonomy validation, deterministic provisional priority assessment, conservative hazard/uncertainty review, and a Gemini Developer API adapter using `gemini-3.1-flash-lite`. Authenticated multipart intake persists a private normalized image and durable analysis job; a worker claims jobs, records attempts, and persists proposals; owner-scoped status and capability-protected staff review-queue/image endpoints are implemented. The Agent 1 result schema includes a backward-compatible multi-issue representation; subcategory and department mapping remain undefined by the current taxonomy. Municipal policy approval, reviewer capability issuance/scoping and dispositions, production media controls, evaluation acceptance, and the other agents remain open.
 
 ### Agent 2 — Resolution and Routing Agent
 
@@ -65,6 +65,8 @@ Do not accept free-form prose as the sole machine-readable decision. The final s
 **Permitted tools:** read-only search of approved department, jurisdiction, team/officer eligibility, and SLA references.<br>
 **Forbidden actions:** create or invent reference records, alter SLA values, commit an assignment, notify staff/citizens, or override authorization.<br>
 **Human review:** required when multiple destinations conflict, reference data is incomplete/stale, proposal is uncertain, or policy requires approval.
+
+**Implementation status:** Agent 2 is invoked from the shared durable job worker after Agent 1's persisted result. Its strict adapter preserves multi-issue traceability, evidence, confidence, facts/inferences, uncertainty, missing-information codes, contradictions and review reasons. It uses local TF-IDF retrieval and the shared Gemini Developer API key/model configuration; it has no external embedding provider or paid fallback. Proposals persist separately from assignments. Multi-issue proposals create idempotent child complaint records and application services synchronize the parent status projection. Staff assignment requires an explicit capability and approved jurisdiction, department, officer eligibility/capacity, and versioned SLA rows, then hands each accepted child to Agent 3 monitoring transactionally. Reference tables are empty by default, so assignment awaits verified data and location-to-jurisdiction mapping. Reference data administration and citizen-visible parent/child history rules remain open. See [Agent 2 integration](agent2-integration.md).
 
 ### Agent 3 — Monitoring and Escalation Agent
 
@@ -106,7 +108,7 @@ sequenceDiagram
     C->>D: Revalidate authority; persist and dispatch permitted action
 ```
 
-The target orchestration uses LangGraph with PostgreSQL-backed state where appropriate, as recommended by the supplied blueprint. The provider/model and concrete deployment remain undecided. The complaint and its durable job must be persisted before asynchronous analysis begins. Orchestration may pause for a reviewer, resume from a recorded decision, and recover after process restart. Database writes and state transitions remain in application services.
+The supplied blueprint recommends LangGraph with PostgreSQL-backed state. That is a target recommendation, not the current implementation: the checked-in workflow is coordinated by durable PostgreSQL job records and separate Python workers, and LangGraph is not a project dependency. The worker design persists the complaint and job before asynchronous analysis; the analysis worker hands off to routing, while the monitoring worker scans deterministic deadlines and invokes escalation reasoning only after a confirmed breach. Preserve this working implementation unless the course rubric explicitly requires LangGraph; do not describe LangGraph as implemented.
 
 ## 6. Tool and execution controls
 

@@ -1,6 +1,6 @@
 # API guidelines and proposed endpoint inventory
 
-**Status:** Target API contract. Current citizen intake/tracking and liveness endpoints are implemented partially; target image, staff, worker, verification, and notification endpoints are not yet implemented.<br>
+**Status:** Target API contract with implemented staff identity and scoped workflow endpoints. A Supabase project and real provider user remain unconfigured; external notification delivery and official municipal reference administration remain incomplete. See [ADR-003](../decisions/ADR-003-staff-identity.md) and the backend implementation notes.<br>
 **Related:** [Functional requirements](../requirements/functional-requirements.md), [roles and use cases](../requirements/user-roles-and-use-cases.md), [error handling](error-handling.md)
 
 ## 1. Contract principles
@@ -21,7 +21,7 @@ Breaking changes require a version/deprecation decision. The team must choose co
 
 ## 3. Authentication and authorization
 
-The current citizen slice verifies externally issued HS256 JWTs. The target requires JWT-based protected staff operations and role/department/jurisdiction scope. Anonymous complaint submission and tracking are supported project policy; tracking must use a high-entropy secret whose verifier/hash is stored server-side, never the public complaint ID alone. Apply rate limits and non-enumerating access responses. Every endpoint enforces capability and resource scope server-side. Citizen verification, Independent Reviewer decisions, Department Administrator actions, and exceptional Senior Authority closure are distinct capabilities enforced by backend state-transition logic and audit. The original officer cannot be the sole reviewer of their own resolution.
+Citizen complaint submission and per-complaint tracking use a one-time high-entropy secret whose keyed verifier is stored server-side; the raw secret is returned once and sent only in `X-Complaint-Access-Token`. Anonymous secret access is rate-limited and invalid credentials receive a non-enumerating response. Staff sign-in uses Supabase Auth asymmetric JWTs verified through cached JWKS keys, exact issuer and audience, expiry and algorithm checks; Samadhan loads the active staff principal, capabilities and scopes from PostgreSQL per request. Token role/permission claims are ignored. Citizen verification, Independent Reviewer decisions, Department Administrator actions, and Senior Authority operations remain separate and server enforced. The original officer cannot be the sole reviewer of their own resolution. Automated tests use mocked keys; live provider sign-in has not been verified.
 
 Reference-code-only tracking is not supported. The target anonymous flow uses a separate high-entropy secret and server-key verifier, with abuse controls and revocation. Lost-token account-style recovery is not promised without independent identity proof. Implement the credential controls before enabling the flow.
 
@@ -107,6 +107,6 @@ Use the stable error envelope and status mapping in [error handling](error-handl
 - Location payload/source, geospatial boundary representation, and jurisdiction lookup contract.
 - Parent/child ticket APIs and citizen-facing aggregate timeline.
 - Durable worker/job/event schemas, internal authentication, retries, claims and recovery.
-- Secure anonymous credential encoding/key rotation, expiry defaults, revocation, rate-limit thresholds and recovery channel; reviewer authority/mapping/outcomes; jurisdiction daylight-saving ambiguity rule; deadline processing/recovery; and reminder delivery/retries. The 48-hour reminder/no-closure-by-silence behavior and seven-calendar-day overdue-review threshold are intended project policy. Late responses before reviewer assignment follow ordinary verification; while review is active they remain visible to the reviewer and cannot auto-close/cancel review.
+- Secure anonymous credential encoding/key rotation, expiry defaults, revocation, rate-limit thresholds and recovery channel; reviewer authority/mapping/outcomes; verified jurisdiction timezones; deadline processing/recovery; and reminder delivery/retries. The 48-hour reminder/no-closure-by-silence behavior and seven-calendar-day overdue-review threshold are intended project policy. The current backend defines an explicit DST rule and surfaces a UTC fallback when a jurisdiction timezone is missing; confirm those operational defaults before production. Late responses before reviewer assignment follow ordinary verification; while review is active they remain visible to the reviewer and cannot auto-close/cancel review.
 - Notification preferences and public-safe error/message language.
 - OpenAPI ownership, contract test tooling, and API release/deprecation process.

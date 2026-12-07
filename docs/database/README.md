@@ -2,18 +2,23 @@
 
 ## Purpose
 
-The database supports complaint intake and processing, media metadata, complaint event history, background processing jobs, AI-agent runs, and analysis results.
+The database supports complaint intake, Agent 1 analysis, Agent 2 routing proposals and child tickets, approved routing references, Agent 3 monitoring, and audit history.
 
 ## Core backend tables
 
 - `complaints`: public reference, owner subject, description, location text, status, creation time.
+- `anonymous_complaint_credentials`: complaint FK, unique keyed verifier, HMAC key ID, created/expiry/revocation timestamps. Raw access secrets are never persisted.
+- `anonymous_access_rate_limits`: HMAC-keyed request buckets, window counters and temporary block times; raw client IPs are not persisted.
 - `complaint_media`: media object metadata, type, size, checksum, uploader, and creation time.
 - `complaint_events`: complaint event type, actor, previous/resulting state, reason, correlation ID, visibility, and timestamp.
 - `background_jobs`: work type, status, retry information, lease fields, and timestamps.
 - `agent_runs`: agent name, provider/model, schema version, attempt number, status, and timestamps.
 - `complaint_analysis`: structured JSON analysis output linked to a complaint, media record, and agent run.
+- `routing_proposals`: validated Agent 2 output linked to Agent 1 analysis and Agent 2 run.
+- `routing_department_references`, `routing_officer_eligibility`, `routing_sla_policies`: active approved-source routing data. Migrations leave these empty; the optional seed command supplies explicitly synthetic evaluator records, not verified municipal records.
+- `complaints.parent_complaint_id`, `child_issue_key`, and nullable `jurisdiction_id`: composite ticket linkage and trusted routing scope.
 
-These descriptions summarize the six supplied SQLAlchemy models; confirm details against the current source before changing the schema.
+These descriptions summarize selected SQLAlchemy models; confirm details against the current source before changing the schema. Migrations `0005_anonymous_complaint_access` through `0008_jurisdiction_mapping` add anonymous access, routing proposals, composite complaint links, routing references, and explicit jurisdiction/ward location aliases.
 
 ## Relationships in supplied models
 
@@ -28,11 +33,10 @@ The database also contains additional fields and relationships not represented i
 
 1. Create a local development database.
 2. Configure `DATABASE_URL` privately in `.env`.
-3. Install compatible PostgreSQL and pgvector components.
-4. Enable extensions using `database/extensions.sql`.
-5. Initialize schema using the team's agreed migrations or schema script after reconciliation.
-6. Verify with `database/verify_schema.sql`.
-7. Test against a fresh disposable database before merging database changes.
+3. Install compatible PostgreSQL. pgvector is not required by the current TF-IDF routing implementation.
+4. Apply reviewed schema revisions with `alembic -c backend/alembic.ini upgrade head`.
+5. Verify migration state with `alembic -c backend/alembic.ini current` and compare ORM metadata with `alembic -c backend/alembic.ini check`.
+6. Run PostgreSQL integration tests against the configured database with the documented opt-in flag.
 
 ## Security and change control
 

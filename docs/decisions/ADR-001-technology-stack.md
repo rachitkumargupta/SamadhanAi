@@ -20,7 +20,7 @@ The supplied complete blueprint names a preferred stack and workload: image-firs
 | Model access | Provider-independent vision/language model adapter | Select after hardware/free-tier, quality, privacy, cost, and data-handling evaluation. |
 | Background work | Scheduled Python worker and PostgreSQL-backed durable jobs/events | Target requirement for async AI and SLA processing; scheduler and safe job claiming must suit hosting. Database alone is not a scheduler. |
 | Media | Private persistent object storage | Provider, scanning, size/dimension limits, retention and access policies pending. |
-| Authentication | JWT-based protected staff operations | Identity issuer and role/scope model pending; anonymous citizen tracking needs separate secret/equivalent. |
+| Authentication | Supabase Auth for external staff identity; Samadhan-owned principals/grants/scopes | Implemented in code; see [ADR-003](ADR-003-staff-identity.md). A live project/account and official role mapping remain evaluator setup. Anonymous citizen tracking uses a separate secret. |
 | Frontend | React with JavaScript | Target recommendation; framework versions pending. |
 | API verification | FastAPI OpenAPI; Postman or equivalent | Contract ownership and workflow pending. |
 | Source control | Git/GitHub | Project repository exists; team workflow/branch policy pending. |

@@ -1,7 +1,7 @@
 # Samadhan AI system architecture
 
 **Status:** Target architecture aligned to the supplied blueprint; not an as-built diagram.<br>
-**Implementation status:** The backend includes authenticated image-first intake and asynchronous Complaint Analyst processing with local private storage and durable database jobs. Other target workflows remain unimplemented. See [backend README](../../backend/README.md).<br>
+**Implementation status:** The backend includes anonymous image-first intake, secret-scoped tracking, durable Agent 1/Agent 2 processing, composite child records, alias-based jurisdiction/ward resolution, synthetic reference seeding, human-reviewed assignment, and Agent 3 monitoring/verification. Staff authentication uses Supabase asymmetric JWTs with Samadhan-owned grants/scopes; the React staff interface connects to analysis review, routing, officer, reviewer, and notification APIs. The local synthetic dataset is evaluation-only. A live identity-provider project, official municipal references, external notifications, and production media/notification integrations remain deployment tasks. See [backend README](../../backend/README.md) and [ADR-003](../decisions/ADR-003-staff-identity.md).<br>
 **Master reference:** [Implementation blueprint](implementation-blueprint.md)
 
 ## Architecture principle

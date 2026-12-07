@@ -22,7 +22,7 @@ proposal = agent.analyze(AnalystInput(
 
 `image` is required. Accepted decoded formats are JPEG, PNG, and WebP. The module caps uploads at 10 MiB and 20 megapixels, applies EXIF orientation, converts to JPEG, and drops source metadata before the provider call. It does not persist uploaded bytes; callers must use private storage and access control.
 
-The provider proposal and enriched `ComplaintAnalysis` schema version is `1.1`. It contains:
+The provider proposal and enriched `ComplaintAnalysis` schema version is `1.2`. Version 1.2 adds an optional `detected_issues` array. Existing top-level fields remain for backward compatibility as the overall analysis summary; when issue entries are present, the top-level `category` mirrors the first detected issue. Consumers that need per-issue details should use `detected_issues`. It contains:
 
 - `outcome`: `completed`, `needs_review`, or `insufficient_context`;
 - `generated_description`: grounded short description when citizen text is absent;
@@ -32,6 +32,7 @@ The provider proposal and enriched `ComplaintAnalysis` schema version is `1.1`. 
 - evidence-linked `priority_factors`, with policy-computed score, criteria, explanation, and separate retained model priority suggestion;
 - `uncertainty`, `missing_information` with stable codes, and `contradictory_information` lists;
 - `possible_multi_department`, `human_review_recommended`, and review reasons.
+- `detected_issues`: one entry per distinct civic problem (not per visual clue), with description, category, confidence, evidence, issue-level provisional priority, and review reasons. `subcategory` and `department_suggestion` are nullable because the active policy has no approved subcategory taxonomy or department mapping; the application forces them to `null` rather than accepting invented assignments.
 
 The configured policy and its explicit provisional priority criteria are documented in the [MVP analysis framework](complaint-analysis-mvp-policy.md) and stored in `backend/app/agents/analysis_policy.json`. The seven category IDs are the candidates listed in FR-ANL-06. They are configurable defaults, not approved municipal taxonomy. `COMPLAINT_ANALYST_CATEGORIES` can restrict (not expand) the policy taxonomy and must include its uncertain fallback; use `COMPLAINT_ANALYST_POLICY_FILE` to select a revised policy JSON. Invalid model categories are converted to `other_uncertain` and flagged for review. Computed priorities are low/medium/high; critical is never assigned automatically. The model's original priority suggestion remains separately visible. None of the provisional values may trigger workflow decisions.
 
@@ -39,19 +40,19 @@ The model is instructed to report visible observations separately from inference
 
 ## Provider configuration and errors
 
-The current adapter uses the OpenAI Responses API with Structured Outputs. Configure:
+The current Agent 1 adapter uses the official Google Gen AI Python SDK (`google-genai`) and Gemini Developer API `generate_content`. The default model is `gemini-3.1-flash-lite`, verified in Google's model catalog. The normalized JPEG bytes are sent as an inline image part with the optional citizen description and location context. The request asks for JSON conforming to the `ComplaintAnalysisDraft` JSON Schema; the application then independently validates the response with Pydantic and applies deterministic policy rules. Configure:
 
 | Variable | Purpose |
 |---|---|
-| `OPENAI_API_KEY` | API credential; absent/blank means `AnalystUnavailable` |
-| `COMPLAINT_ANALYST_MODEL` | Vision-capable model ID; default `gpt-6-luna` |
+| `GEMINI_API_KEY` | Gemini Developer API credential; absent/blank means `AnalystUnavailable` |
+| `COMPLAINT_ANALYST_MODEL` | Gemini model ID; default `gemini-3.1-flash-lite` |
 | `COMPLAINT_ANALYST_TIMEOUT_SECONDS` | Bounded provider timeout; default 30 seconds |
 | `COMPLAINT_ANALYST_CATEGORIES` | Comma-separated allowed taxonomy IDs |
 | `COMPLAINT_ANALYST_POLICY_FILE` | Optional path to a versioned policy JSON replacing the bundled provisional MVP policy |
 | `COMPLAINT_MEDIA_STORAGE_DIR` | Private local normalized-image directory; default `./private_media` |
 | `COMPLAINT_ANALYSIS_WORKER_POLL_SECONDS` | Idle worker polling interval; default 2 seconds |
 
-The request sets `store=false` and disables SDK retries. Provider/network/parse failures raise `AnalystProviderError`; invalid or oversized uploads raise `AnalystInputError`. No fallback response is synthesized. A caller should persist the complaint/media/job before invocation as required by the architecture, and record an explicit failure/review outcome if analysis fails.
+The Gemini SDK is configured for one HTTP attempt so the durable worker owns retries. Authentication/access errors, model-not-found errors, exhausted quota, malformed output, and empty output are terminal; likely transient rate limits, server errors, and network timeouts receive bounded worker retries with exponential delay and jitter. Durable error codes contain no provider message, key, complaint text, or image data. No fallback response is synthesized and no alternative paid provider is called.
 
 ## Workflow/API integration status
 
@@ -71,9 +72,9 @@ The initial response includes `public_reference`, `analysis_status: "pending"`, 
 
 Before any model call, the API normalizes and privately stores the image, then commits the complaint, media reference, initial event, and unique durable job in one transaction. The separate worker claims jobs with a PostgreSQL row lock and lease, creates an `agent_runs` record per attempt, and stores successful results in `complaint_analysis`. Provider failures receive bounded retries; exhausted/misconfigured jobs become a manual-review state without changing complaint status. Run it with `python -m backend.app.workers.complaint_analysis_worker`; `--once` processes at most one job. Do not expose local file paths or raw provider errors to citizens.
 
-Job execution is at-least-once. A worker crash after the provider responds but before the result transaction commits can cause a repeated provider call after lease expiry. Persisted output is associated with a unique run/attempt and no complaint action is applied by the worker. `GET /api/v1/staff/complaint-analysis/reviews` now lists failed analyses and results that require human review; the linked image route returns the normalized JPEG with private no-store caching. Both require a signed JWT containing the explicit `complaint_analysis:review` permission. The trusted identity provider must grant this only to approved staff. The current queue is read-only: assignment, disposition/override recording, scoped reviewer eligibility, and operator retry are still unimplemented because review ownership and staff authorization decisions remain open.
+Job execution is at-least-once. A worker crash after the provider responds but before the result transaction commits can cause a repeated provider call after lease expiry. Persisted output is associated with a unique run/attempt and no complaint action is applied by the worker. `GET /api/v1/staff/complaint-analysis/reviews` lists failed analyses and results that require human review; the linked image route returns the normalized JPEG with private no-store caching. Both require Supabase-verified external staff identity and an active Samadhan `complaint_analysis:review` grant, department-administrator role, and applicable jurisdiction/ward scope. A disposition is persisted with a reason as an auditable review record and does not bypass Agent 1 validation or automatically authorize routing. Provider configuration and a live token remain evaluator setup; see [ADR-003](../decisions/ADR-003-staff-identity.md).
 
-The current private local filesystem adapter is for development/single-host use only. Only the normalized image is retained; original-evidence retention, malware scanning, production object storage, retention/deletion and access operations need policy/security approval. The OpenAI adapter is implemented for development but remains subject to project approval of the provider, model, and data-handling terms. A configurable deterministic MVP taxonomy/priority framework now exists; it is explicitly provisional pending policy approval. It provides explainable priority proposals and conservative review triggers, not official priority thresholds or emergency decisions. Model recommendations must not be used as operational authority.
+The current private local filesystem adapter is for development/single-host use only. Only the normalized image is retained; original-evidence retention, malware scanning, production object storage, retention/deletion and access operations need policy/security approval. Gemini Developer API is the selected Agent 1 integration, but production data-handling approval remains necessary before using real citizen evidence. A configurable deterministic MVP taxonomy/priority framework now exists; it is explicitly provisional pending policy approval. It provides explainable priority proposals and conservative review triggers, not official priority thresholds or emergency decisions. Model recommendations must not be used as operational authority.
 
 ## Tests
 

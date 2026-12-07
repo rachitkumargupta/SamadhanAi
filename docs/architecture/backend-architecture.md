@@ -1,7 +1,7 @@
 # Backend architecture proposal
 
 **Status:** Target module boundaries aligned to the supplied blueprint; policy/operations details remain open.<br>
-**Implementation state:** The backend is a partial authenticated complaint intake/tracking slice with required image upload, private local media storage, a PostgreSQL-backed analysis job, a Complaint Analyst worker, a capability-protected read-only analysis review queue, and a configurable provisional MVP taxonomy/priority framework. Municipal policy approval, review assignment/dispositions/retries, production media controls, routing, SLA worker, notifications, broader staff APIs, and citizen verification remain open. See [backend README](../../backend/README.md).
+**Implementation state:** The backend has anonymous complaint intake/tracking and durable Agent 1 and Agent 2 workers, with persisted validated analysis/routing proposals, composite child records, parent status synchronization, staff analysis/routing review, and assignment validation against approved references before Agent 3 handoff. Staff identity uses Supabase asymmetric JWT validation with Samadhan-owned principals, capabilities, scopes, and authorization audit. Migrations leave municipal references empty; a synthetic seed loader and exact alias-based jurisdiction resolver support evaluation but do not establish official data. Agent 3 includes deterministic SLA scanning, officer proof, citizen verification, independent review, notification access, and scoped senior-authority escalation reads. The React staff portal connects to the protected workflows. Live provider configuration, official reference approval, production media controls, and external notifications remain open. See [backend README](../../backend/README.md) and [ADR-003](../decisions/ADR-003-staff-identity.md).
 
 ## 1. Design goals
 
@@ -97,7 +97,7 @@ Represent complaint state, allowed transitions, assignment constraints, SLA conc
 - Keep query methods scoped and purpose-specific; do not expose arbitrary query capabilities to agents.
 - Keep schema changes in Alembic migrations; the target database is PostgreSQL and concrete server versions require confirmation.
 
-The target stack recommends PostgreSQL, SQLAlchemy, and Alembic. Current code already uses SQLAlchemy/Alembic, but these choices and supported PostgreSQL version still require team confirmation. The target uses pgvector for approved policy retrieval; it is not implemented.
+The backend uses PostgreSQL, SQLAlchemy, and Alembic. The integrated Agent 2 currently uses local TF-IDF for retrieval without external embedding calls; pgvector remains a possible future option for versioned approved-policy retrieval and is not implemented.
 
 ### AI orchestration and execution controls
 
@@ -164,12 +164,14 @@ Test runner, database test environment, lint/type tools, and CI remain team deci
 
 ## 8. Implementation sequence recommendation
 
-1. Confirm role grants, anonymous tracking security details, normalized state names/transitions, taxonomy, and data ownership. Implement the 48-hour citizen confirm/dispute workflow and reminder, then the intended seven-calendar-day overdue-review handoff with jurisdiction-timezone deadline semantics, durable recovery, late-response serialization, and assigned reviewer outcomes.
+This sequence preserves the dependency order from the original plan. The backend verification items in steps 1 and 6 are now implemented as the current Agent 3 slice; production role/reference-data approval, operational release checks, and frontend integration remain open.
+
+1. Confirm role grants, anonymous tracking security details, normalized state names/transitions, taxonomy, and data ownership. Implement citizen confirm/dispute handling, the 48-hour reminder, and the intended seven-calendar-day overdue-review handoff with jurisdiction-timezone deadline semantics, durable recovery, late-response serialization, and assigned reviewer outcomes.
 2. Extend the current slice to image validation/private storage and persist complaint plus durable async analysis job before model calls.
 3. Add the Complaint Analyst and human review; then policy-grounded routing validation.
 4. Build the deterministic recoverable SLA worker, durable idempotent events, and recovery checks.
 5. Add parent-child tickets with independent child assignments/SLAs/history, aggregation and routing-loop controls; invoke Monitoring & Escalation only from valid events; add notification records.
-6. Add officer work, evidence submission, the 48-hour citizen confirmation/dispute flow, and independent review. Implement the intended seven-calendar-day verification-overdue routing after deadline, retry/recovery, and reviewer outcome details are specified.
+6. Add officer work, evidence submission, citizen confirmation/dispute, and independent review. Implement the 48-hour reminder and seven-calendar-day verification-overdue routing with retry/recovery and reasoned reviewer outcomes.
 7. Harden authorization, recovery, privacy, performance, and acceptance tests; connect optional email/MCP/authority integrations only when approved.
 
 AI remains optional for transaction correctness and core recordkeeping; its analysis runs asynchronously after durable complaint persistence.

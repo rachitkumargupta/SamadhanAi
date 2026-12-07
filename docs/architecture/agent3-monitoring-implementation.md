@@ -8,7 +8,7 @@
 
 - **Agent 2 / approved policy data** supplies the selected SLA policy ID, its version, and the deadline. Agent 3 stores and monitors those values; it does not invent or calculate them.
 - **Deterministic monitoring worker** checks due deadlines, updates states, records events, and creates durable jobs and in-app notification records. Deadline comparison is ordinary database/application logic; no language model is used for it.
-- **Agent 3 (LLM)** is invoked only for a durable job created after the worker confirms an SLA breach. It summarizes the case history and may recommend an eligible senior authority from the configured database records. Its output is a proposal, not a policy decision or an independent action.
+- **Agent 3 (LLM)** uses the shared Gemini Developer API client and `GEMINI_API_KEY`, defaulting to `gemini-3.1-flash-lite`. It is invoked only for a durable job created after the worker confirms an SLA breach. It summarizes the case history and may recommend an eligible senior authority from configured database records. Its output is a proposal, not a policy decision or an independent action. No paid fallback is configured; free-tier availability depends on the Google AI project quota and billing configuration.
 
 ## 2. End-to-end workflow
 
@@ -48,25 +48,23 @@ The worker runs on a configurable interval and examines indexed due rows. It is 
 2. The image is stored privately; the database keeps an opaque evidence reference and media metadata.
 3. The complaint is **not closed**. The monitoring case moves through `resolution_submitted` to `pending_citizen_verification`; the complaint status is `resolved_pending_verification`.
 4. The citizen receives an in-app notification record and a protected proof URL.
-5. If no citizen response arrives by the configured verification deadline, the worker records `VERIFICATION_OVERDUE` and assigns an eligible independent reviewer from the same jurisdiction, with no department affiliation.
+5. At 48 elapsed hours without a citizen response, the worker records one reminder event and queues one in-app reminder; the case stays pending. At the same local wall-clock time seven calendar days after verification starts, the worker records `VERIFICATION_OVERDUE` and assigns an eligible independent reviewer from the same jurisdiction, with no department affiliation.
 
-The officer proof upload and protected proof reads are implemented. Citizens can confirm completion or dispute it; disputes go to an assigned senior authority. If the citizen does not respond before the deadline, the worker assigns an independent reviewer. Both assigned decision-makers can confirm completion and close the case, or return the work to the officer. Late citizen responses after reviewer handoff are recorded for the reviewer and cannot auto-close or cancel the review. A recipient-scoped in-app notification API is implemented. A frontend inbox and email/SMS/WhatsApp delivery are not included.
+The officer proof upload and protected proof reads are implemented. Citizens can confirm completion or dispute it; both disputes and seven-day silence go to an assigned Independent Reviewer. The reviewer can confirm completion and close the case, or return the work to the officer. Late citizen responses after reviewer assignment are recorded for the reviewer and cannot auto-close or cancel the review. A recipient-scoped in-app notification API is implemented. A frontend inbox and email/SMS/WhatsApp delivery are not included.
 
 ### Officer proof API
 
 - `POST /api/v1/staff/complaints/{public_reference}/resolution-proof` accepts an image from the assigned officer with the `complaint:resolve` permission.
 - `GET /api/v1/complaints/{public_reference}/verification-proof` serves the proof only to the complaint owner.
-- `GET /api/v1/staff/verification-reviews/{public_reference}/proof` serves it only to the assigned independent reviewer after the case enters `review_required`; the token must include `complaint_verification:review`.
-- `POST /api/v1/complaints/{public_reference}/verification-decision` accepts citizen `confirm` or `dispute`; disputes require a reason and are assigned to an eligible senior authority from the same department and jurisdiction.
-- `GET /api/v1/staff/complaints/{public_reference}/verification-review` returns dispute context to the assigned senior authority; `GET /api/v1/staff/complaints/{public_reference}/verification-proof` serves that authority the proof.
-- `POST /api/v1/staff/complaints/{public_reference}/verification-decision` lets the assigned senior authority confirm completion or return the work to the officer.
-- `GET /api/v1/staff/verification-reviews/{public_reference}` returns review context, including late citizen responses, only to the assigned independent reviewer.
-- `POST /api/v1/staff/verification-reviews/{public_reference}/decision` lets that reviewer confirm completion or return work to the officer.
+- `GET /api/v1/staff/verification-reviews/{public_reference}/proof` serves it only to the assigned active Independent Reviewer with the Samadhan `complaint_verification:review` grant and matching resource scope. External token permission claims are ignored.
+- `POST /api/v1/complaints/{public_reference}/verification-decision` accepts citizen `confirm` or `dispute`; disputes require a reason and are assigned to an eligible Independent Reviewer from the same jurisdiction, outside the department under review.
+- `GET /api/v1/staff/verification-reviews/{public_reference}` returns overdue or dispute review context, including late citizen responses, only to the assigned independent reviewer.
+- `POST /api/v1/staff/verification-reviews/{public_reference}/decision` lets the assigned reviewer confirm completion or return the work to the officer for either review type.
 - `GET /api/v1/notifications?unread_only=true` lists only notifications addressed to the caller; staff require `monitoring_notifications:read`.
 - `PATCH /api/v1/notifications/{notification_id}/read` marks only the caller's notification as read.
 - Upload stores a normalized private image and metadata, changes the complaint status to `resolved_pending_verification`, and does not close it. The deterministic worker starts the citizen verification window and records the citizen notification on its next scan. Late responses after reviewer assignment are retained for the reviewer and cannot auto-close or cancel review.
 
-These routes require an existing `monitoring_cases` record. The Agent 2 assignment workflow is not wired to register it automatically.
+These routes require an existing `monitoring_cases` record. Agent 2's staff assignment operation now registers that case transactionally when, and only when, approved routing and SLA reference rows validate.
 
 ## 4. What happens when an SLA is breached
 
@@ -104,7 +102,7 @@ Authority subject fields on `monitoring_cases` correspond to identity subjects b
 | Verification | `pending_citizen` | Waiting for citizen confirmation or dispute. |
 | Verification | `review_required` | No citizen response by the deadline; reviewer assignment is required. |
 | Verification | `approved` | Citizen or assigned reviewer/authority confirmed completion; case is closed. |
-| Verification | `disputed` | Citizen dispute is awaiting the assigned senior authority. |
+| Verification | `disputed` | Citizen dispute is awaiting the assigned Independent Reviewer. |
 
 ## 7. Run the database migration and worker
 
@@ -116,7 +114,7 @@ alembic -c backend/alembic.ini upgrade head
 
 Load only approved authority-directory records into `monitoring_authorities`. The application integration should register each case using Agent 2's already-selected policy and deadline. Then start the deterministic worker in a separate process:
 
-Agent 2's trusted assignment workflow can register a case through `PUT /api/v1/staff/monitoring/cases/{public_reference}` after its routing and SLA values have been validated. The caller must have the explicit `complaint:monitoring:register` capability. The body contains `jurisdiction_id`, `department_id`, `assigned_officer_subject`, `sla_policy_id`, `sla_policy_version`, and timezone-aware `sla_deadline_at`; Agent 3 stores these values and does not select or calculate policy. Repeating an identical registration is safe; a conflicting registration returns `409` and does not overwrite active monitoring state. This HTTP endpoint commits its own database transaction; an in-process assignment workflow can instead call `register_monitoring_case` in its transaction. The upstream assignment service still needs to call one of these integration points when an assignment is accepted.
+The direct `PUT /api/v1/staff/monitoring/cases/{public_reference}` integration remains protected by `complaint:monitoring:register` for trusted integrations. The root Agent 2 route is preferred for normal assignments: `POST /api/v1/staff/routing-proposals/{proposal_id}/assign` requires `complaint:routing:assign`, verifies approved department, officer eligibility/workload, complaint jurisdiction and SLA policy rows, then invokes `register_monitoring_case` in the same transaction. It derives the deadline from the approved SLA duration; Agent 3 itself does not choose policy. The migration creates no reference rows, so the assignment route remains closed until verified data has been loaded.
 
 ```powershell
 python -m backend.app.workers.monitoring_worker
@@ -130,12 +128,13 @@ python -m backend.app.workers.monitoring_worker --once
 
 ## 8. Configuration and decisions still needed
 
-- The current verification window defaults to **168 elapsed hours (7 days)** and is configurable. Confirm the production policy and timezone/DST treatment before real use.
+- The overdue threshold defaults to seven calendar days; the 48-hour reminder is separately configurable. Routing reference rows may provide an IANA timezone, which is copied to each monitoring case. If it is absent, the current engineering fallback calculates in UTC and sets `timezone_fallback_used` in the verification-start event and notification; this fallback is visible and must not be described as an official municipal timezone policy. For daylight-saving transitions, ambiguous times choose the earlier occurrence; nonexistent local times move forward to the first valid minute.
 - The configured authority directory must reflect the approved jurisdiction and department hierarchy. Reviewer independence must be enforced by trusted data and permissions.
 - Confirm image storage, malware scanning, retention, and model-provider data handling before production.
 - Build a frontend notification inbox or approved external delivery adapter if users need to receive notification records outside the API.
-- Connect the Agent 2 assignment workflow to the new registration endpoint so accepted assignments register automatically.
-- Multi-department parent/child tickets are outside the current one-monitoring-case-per-complaint schema.
+- Load approved jurisdiction, department, officer eligibility/capacity, and SLA data before enabling assignment.
+- Populate the optional timezone on each approved department/jurisdiction routing reference from a verified source. Missing timezone does not block the 48-hour reminder; the seven-calendar-day deadline uses the explicit, surfaced UTC fallback until verified timezone data is supplied.
+- Multi-department parent/child tickets now have separate complaint rows; each assigned child receives its own monitoring case and child status changes update the parent projection. Review the aggregate states and citizen-visible history rules before production.
 
 ## 9. Source locations
 

@@ -1,9 +1,9 @@
 # Complaint lifecycle and state-machine proposal
 
-**Status:** Target workflow. Anonymous tracking and the seven-calendar-day overdue-review path are intended project policies. Role grants, normalized state names, daylight-saving ambiguity handling, reviewer authority mapping, and production operations require detail before implementation.<br>
+**Status:** Product-policy reference; the current backend implements the documented verification and overdue-review slice. Anonymous tracking and the seven-calendar-day overdue-review path are project policies, not statutory claims. Real staff grants, municipal reviewer mapping, verified jurisdiction timezones, and production operations remain deployment decisions.<br>
 **Related:** [Functional requirements](../requirements/functional-requirements.md), [roles and use cases](../requirements/user-roles-and-use-cases.md), [MVP scope](../requirements/MVP-scope.md), [master blueprint](implementation-blueprint.md)
 
-This page describes the target workflow, not a claim about current implementation or statutory municipal authority. State names and implementation details require approval. The project baseline requires citizen confirm/dispute after resolution evidence, a reminder at 48 hours without response, and no closure by silence. Application code alone authorizes and persists transitions; an agent recommendation is never a transition.
+This page describes the project workflow, not a claim about statutory municipal authority. The current backend supports citizen confirm/dispute after resolution evidence, a reminder at 48 elapsed hours without response, independent review of disputes and seven-calendar-day silence, and no closure by silence. Real authority grants and reference data still require approval. Application code alone authorizes and persists transitions; an agent recommendation is never a transition.
 
 ## Complaint/ticket states
 
@@ -49,7 +49,7 @@ flowchart TD
   Work --> Resolution{Officer completes work?}
   Resolution -->|No| Work
   Resolution -->|Yes| Evidence[Officer submits resolution notes and evidence]
-  Evidence --> Verify[Pending citizen verification: 48 hours]
+Evidence --> Verify[Citizen verification pending; reminder at 48 hours]
   Verify -->|Confirm| Close[Authorized closure]
   Verify -->|Dispute| Audit[Independent review queue]
   Verify -->|48h no response| Remind[Send reminder; keep pending]
@@ -81,7 +81,7 @@ SLA values, calendars, pause/resume semantics, scheduler, claim mechanism, and d
 
 ## Resolution verification
 
-Officer submission is a proposal, not closure. The backend stores required category-appropriate evidence, starts the 48-hour citizen decision period, records its deadline, and sends the citizen a notification and proof card with confirm/dispute actions. Citizen confirmation triggers the authorized normal closure transition; a dispute enters the assigned Independent Reviewer queue. At 48 hours without response, send a reminder and keep the case pending. Silence never counts as confirmation.
+Officer submission is a proposal, not closure. The backend stores required category-appropriate evidence, starts citizen verification, records its seven-calendar-day overdue deadline, and sends the citizen a notification and proof card with confirm/dispute actions. Citizen confirmation triggers the authorized normal closure transition; a dispute enters the assigned Independent Reviewer queue. At 48 elapsed hours without response, send a reminder and keep the case pending. Silence never counts as confirmation.
 
 **Intended overdue path:** if no response has been received by seven calendar days from verification start, transition the case to `VERIFICATION_OVERDUE` and route it to the Independent Reviewer queue. The reviewer examines evidence and history, records a reasoned outcome, and may approve closure only when explicitly authorized or return/reopen the work when authorized. Missing citizen response alone is never proof of resolution. The 7-day threshold is a Samadhan AI design policy, not a universal municipal rule. A late citizen response is recorded. Before reviewer assignment, process it through ordinary verification rules after checking current state and authorization. Once review is queued or assigned, preserve the response and show it to the reviewer; it must not automatically close the complaint or cancel active review. A late dispute does not automatically reprioritize the review; it is recorded as new input for the reviewer. Serialize responses, reviewer assignment/reassignment, and decisions using a transaction and row lock or version check. Record review outcome, actor, timestamp, reason, and authorized resulting transition. Backend transition guards enforce these rules.
 
@@ -93,4 +93,4 @@ For each material action record actor/system, action, target, time, prior/result
 
 ## Decisions before production
 
-Approve role grants and normalized state transitions; category/department/jurisdiction data; SLA values/calendar; evidence standards; reviewer mapping/outcomes; parent exception authority; correction/retention/deletion; and event/job recovery behavior. The intended seven-calendar-day review path and late-response default are documented; before implementation, decide real-world reviewer authority/mapping and the jurisdiction's daylight-saving ambiguity rule. Recommended deadline semantics: reminder due exactly 48 elapsed hours after verification starts; derive the seven-day local deadline at the same wall-clock time seven dates later in the complaint jurisdiction's configured IANA timezone; preserve timezone context and store due instants in UTC; treat the overdue deadline as inclusive (`now >= deadline`); and process missed deadlines after downtime. A missing timezone must be surfaced, never inferred from a device; keep the complaint pending and revalidate current state before overdue transition/reviewer assignment. Update this contract and its API/data model whenever approved decisions change.
+Approve real role grants and reference data: category/department/jurisdiction records, SLA values/calendar, evidence standards, reviewer mapping/outcomes, parent exception authority, correction/retention/deletion, and event/job operations. The implementation uses a deterministic DST rule: ambiguous local times choose the earlier occurrence; nonexistent local times move forward to the first valid minute. The reminder is due exactly 48 elapsed hours after verification starts; derive the seven-day local deadline at the same wall-clock time seven dates later in the configured jurisdiction IANA timezone; preserve timezone context and store due instants in UTC; treat the overdue deadline as inclusive (`now >= deadline`); and process missed deadlines after downtime. If timezone data is absent, the implementation uses and surfaces a UTC fallback; it never infers a timezone from a device. Update this contract and its API/data model whenever approved project decisions change.

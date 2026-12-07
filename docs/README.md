@@ -4,7 +4,7 @@ This documentation set is aligned to the supplied **Complete Project Specificati
 
 ## Current status
 
-The backend includes image-first intake, asynchronous analysis, and an integration-stage Agent 3 worker with officer resolution-proof upload and protected proof access. Citizen confirmation/dispute and assigned senior-authority/independent-review decisions are represented in the Agent 3 API. Automatic SLA-case registration, parent/child tickets, frontend notification screens, external delivery, and production integrations remain outstanding. Check [backend setup and implementation status](../backend/README.md), [Agent 3 implementation notes](architecture/agent3-monitoring-implementation.md), and [roadmap](planning/roadmap.md) before treating target capabilities as complete.
+The backend implements image-first anonymous intake, durable Agent 1 analysis and Agent 2 proposal processing, parent/child tickets, jurisdiction resolution from configured aliases, staff-authorized assignment, and Agent 3 monitoring/verification. React includes citizen tracking and connected staff workflows. Migrations create the reference tables empty; the current local database has a separately loaded, clearly labelled synthetic evaluator dataset. The administrator workflow provisions staff principals against those existing references; no general municipal-reference administration UI is implemented. Automated tests and PostgreSQL integration checks pass, but real Supabase browser login, live Gemini image inference, and a complete browser-driven lifecycle remain unverified. The workers implement the current orchestration; LangGraph remains a target-scope decision. Official municipal data/policy approval, external notification delivery, and production media integrations remain outstanding. Check [backend setup and implementation status](../backend/README.md), [Agent 2 integration](architecture/agent2-integration.md), [Agent 3 implementation notes](architecture/agent3-monitoring-implementation.md), and [roadmap](planning/roadmap.md) before treating target capabilities as live-verified.
 
 ## Contents
 
@@ -17,6 +17,7 @@ The backend includes image-first intake, asynchronous analysis, and an integrati
 - [System architecture](architecture/system-architecture.md)
 - [Backend architecture](architecture/backend-architecture.md)
 - [Three-agent contracts](architecture/ai-agent-architecture.md)
+- [Agent 2 integration](architecture/agent2-integration.md)
 - [Complaint lifecycle](architecture/complaint-lifecycle.md)
 - [Conceptual data model](database/data-model.md)
 - [Security design](security/security-design.md)
