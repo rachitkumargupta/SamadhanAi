@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import random
 import socket
 import time
 from datetime import datetime, timedelta, timezone
@@ -31,6 +32,14 @@ from backend.app.models import (
     Complaint,
     ComplaintAnalysis,
     ComplaintMedia,
+    RoutingProposal,
+    RoutingDepartmentReference,
+    JurisdictionReference,
+    ComplaintEvent,
+)
+from backend.app.agents.resolution_routing import (
+    RoutingInputError, RoutingProviderError, adapt_analysis, build_routing_proposal,
+    create_recommender, retrieve_draft_context,
 )
 from backend.app.storage import PrivateLocalMediaStore
 
@@ -67,7 +76,7 @@ class ComplaintAnalysisWorker:
             exhausted_ids = list(
                 session.scalars(
                     select(BackgroundJob.id).where(
-                        BackgroundJob.work_type == "complaint_analysis",
+                        BackgroundJob.work_type.in_(("complaint_analysis", "resolution_routing")),
                         BackgroundJob.status == "running",
                         BackgroundJob.lease_expires_at <= now,
                         BackgroundJob.attempt_count >= BackgroundJob.max_attempts,
@@ -100,7 +109,7 @@ class ComplaintAnalysisWorker:
             job = session.scalar(
                 select(BackgroundJob)
                 .where(
-                    BackgroundJob.work_type == "complaint_analysis",
+                    BackgroundJob.work_type.in_(("complaint_analysis", "resolution_routing")),
                     BackgroundJob.attempt_count < BackgroundJob.max_attempts,
                     or_(
                         (BackgroundJob.status == "pending") & (BackgroundJob.available_at <= now),
@@ -135,6 +144,12 @@ class ComplaintAnalysisWorker:
             return False
 
         with self._session_factory() as session:
+            claimed = session.get(BackgroundJob, job_id)
+            is_routing_job = claimed is not None and claimed.work_type == "resolution_routing"
+        if is_routing_job:
+            return self._process_routing(job_id)
+
+        with self._session_factory() as session:
             job = session.get(BackgroundJob, job_id)
             if job is None or job.lease_owner != self._worker_id:
                 return True
@@ -154,7 +169,7 @@ class ComplaintAnalysisWorker:
                 job_id=job.id,
                 attempt_number=job.attempt_count,
                 agent_name="complaint_analyst",
-                provider="openai",
+                provider="google_gemini",
                 model=self._settings.complaint_analyst_model,
                 schema_version=ANALYSIS_SCHEMA_VERSION,
                 status="running",
@@ -182,8 +197,8 @@ class ComplaintAnalysisWorker:
         except AnalystInputError:
             self._finish_failure(job_id, run_id, "stored_media_invalid", retryable=False)
             return True
-        except AnalystProviderError:
-            self._finish_failure(job_id, run_id, "provider_analysis_failed", retryable=True)
+        except AnalystProviderError as exc:
+            self._finish_failure(job_id, run_id, exc.code, retryable=exc.retryable)
             return True
         except OSError:
             self._finish_failure(job_id, run_id, "media_read_failed", retryable=True)
@@ -197,17 +212,26 @@ class ComplaintAnalysisWorker:
                 return True
             run.status = "completed"
             run.completed_at = now
-            session.add(
-                ComplaintAnalysis(
+            analysis_record = ComplaintAnalysis(
                     complaint_id=job.complaint_id,
                     media_id=job.media_id,
                     agent_run_id=run.id,
                     schema_version=result.schema_version,
-                    provider="openai",
+                    provider="google_gemini",
                     model=self._settings.complaint_analyst_model,
                     result=result.model_dump(mode="json"),
                 )
-            )
+            session.add(analysis_record)
+            session.flush()
+            session.add(BackgroundJob(
+                complaint_id=job.complaint_id,
+                media_id=job.media_id,
+                work_type="resolution_routing",
+                payload={"analysis_id": str(analysis_record.id)},
+                idempotency_key=f"resolution_routing:{analysis_record.id}",
+                status="pending",
+                max_attempts=2,
+            ))
             job.status = "succeeded"
             job.lease_owner = None
             job.lease_expires_at = None
@@ -215,6 +239,165 @@ class ComplaintAnalysisWorker:
             job.error_code = None
             session.commit()
         return True
+
+    def _process_routing(self, job_id: UUID) -> bool:
+        with self._session_factory() as session:
+            job = session.get(BackgroundJob, job_id)
+            if job is None or job.lease_owner != self._worker_id:
+                return True
+            try:
+                analysis_id = UUID(job.payload["analysis_id"])
+            except (KeyError, ValueError, TypeError):
+                self._finish_failure(job_id, UUID(int=0), "routing_analysis_reference_invalid", retryable=False)
+                return True
+            analysis = session.get(ComplaintAnalysis, analysis_id)
+            complaint = session.get(Complaint, job.complaint_id)
+            if analysis is None or complaint is None or analysis.complaint_id != complaint.id:
+                self._finish_failure(job_id, UUID(int=0), "routing_analysis_unavailable", retryable=False)
+                return True
+            if session.scalar(select(RoutingProposal.id).where(RoutingProposal.analysis_id == analysis.id)):
+                job.status = "succeeded"
+                job.completed_at = utc_now()
+                job.lease_owner = None
+                job.lease_expires_at = None
+                session.commit()
+                return True
+            run = AgentRun(
+                complaint_id=complaint.id, job_id=job.id,
+                attempt_number=job.attempt_count, agent_name="resolution_routing",
+                provider="google_gemini", model=self._settings.resolution_routing_model,
+                schema_version="1.0", status="running",
+            )
+            session.add(run)
+            session.flush()
+            run_id, analysis_id = run.id, analysis.id
+            agent_result = analysis.result
+            complaint_id, public_reference = complaint.id, complaint.public_reference
+            description, location_text = complaint.description, complaint.location_text
+            jurisdiction_id = complaint.jurisdiction_id
+            eligible_department_labels = list(session.scalars(
+                select(RoutingDepartmentReference.display_name)
+                .join(JurisdictionReference, JurisdictionReference.jurisdiction_id == RoutingDepartmentReference.jurisdiction_id)
+                .where(
+                    RoutingDepartmentReference.jurisdiction_id == jurisdiction_id,
+                    RoutingDepartmentReference.approved.is_(True),
+                    RoutingDepartmentReference.active.is_(True),
+                    JurisdictionReference.active.is_(True),
+                ).order_by(RoutingDepartmentReference.display_name)
+            )) if jurisdiction_id else []
+            session.commit()
+
+        failure_code = None
+        try:
+            routed_input = adapt_analysis(
+                analysis_id=analysis_id, complaint_id=complaint_id,
+                public_reference=public_reference, original_complaint=description,
+                location_text=location_text, result=agent_result,
+            )
+        except RoutingInputError:
+            routed_input = None
+            failure_code = "agent1_result_not_routable"
+        draft, context = None, []
+        if routed_input is not None:
+            if not jurisdiction_id:
+                failure_code = "jurisdiction_unresolved"
+            elif not eligible_department_labels:
+                failure_code = "routing_department_references_unavailable"
+            else:
+                try:
+                    query = " ".join([issue.category or "" for issue in routed_input.issues] + [issue.description for issue in routed_input.issues])
+                    context = retrieve_draft_context(query, self._settings.resolution_routing_policy_dir)
+                    draft = create_recommender(self._settings).recommend(routed_input, context, eligible_department_labels)
+                except RoutingProviderError as exc:
+                    if exc.retryable:
+                        self._finish_failure(job_id, run_id, exc.code, retryable=True)
+                        return True
+                    failure_code = exc.code
+                except OSError:
+                    failure_code = "routing_policy_retrieval_failed"
+                except Exception as exc:
+                    logger.warning("Agent 2 proposal deferred error_type=%s", type(exc).__name__)
+                    failure_code = "routing_processing_failed"
+
+        if routed_input is None:
+            proposal = {
+                "schema_version": "1.0", "analysis_id": str(analysis_id),
+                "complaint_id": str(complaint_id), "public_reference": public_reference,
+                "analysis_outcome": "needs_review", "issues": [],
+                "multi_department_recommended": False, "human_review_required": True,
+                "human_review_reasons": [failure_code], "missing_information": [],
+                "retrieved_context": [], "retrieved_sources_are_authoritative": False,
+                "failure_code": failure_code,
+            }
+        else:
+            try:
+                proposal = build_routing_proposal(
+                    analysis_id=analysis_id, routed_input=routed_input, draft=draft,
+                    retrieved_context=context, failure_code=failure_code,
+                    eligible_department_labels=eligible_department_labels,
+                )
+            except RoutingInputError:
+                proposal = build_routing_proposal(
+                    analysis_id=analysis_id, routed_input=routed_input, draft=None,
+                    retrieved_context=context, failure_code="routing_response_invalid",
+                )
+        with self._session_factory() as session:
+            job, run = session.get(BackgroundJob, job_id), session.get(AgentRun, run_id)
+            if job is None or run is None or job.lease_owner != self._worker_id:
+                return True
+            session.add(RoutingProposal(
+                complaint_id=complaint_id, analysis_id=analysis_id,
+                agent_run_id=run.id, result=proposal,
+            ))
+            self._create_composite_children(session, job, proposal)
+            session.add(ComplaintEvent(
+                complaint_id=complaint_id,
+                event_type="agent2_routing_proposal_recorded",
+                actor_subject="system:resolution_routing",
+                reason="Provisional routing proposal stored; assignment awaits approved references and staff authorization.",
+                visibility="internal",
+            ))
+            run.status, run.completed_at = "completed", utc_now()
+            job.status, job.completed_at = "succeeded", utc_now()
+            job.lease_owner = job.lease_expires_at = None
+            job.error_code = None
+            session.commit()
+        return True
+
+    @staticmethod
+    def _create_composite_children(session: Session, job: BackgroundJob, proposal: dict) -> None:
+        issues = proposal.get("issues") or []
+        if len(issues) < 2:
+            return
+        parent = session.get(Complaint, job.complaint_id)
+        if parent is None:
+            return
+        for item in issues:
+            issue_id = item.get("issue_id")
+            if not issue_id:
+                continue
+            child = session.scalar(select(Complaint).where(
+                Complaint.parent_complaint_id == parent.id,
+                Complaint.child_issue_key == issue_id,
+            ).with_for_update())
+            if child is not None:
+                continue
+            child = Complaint(
+                public_reference=f"{parent.public_reference}-{issue_id.replace('-', '')[:8].upper()}",
+                owner_subject=parent.owner_subject, description=parent.description,
+                location_text=parent.location_text, status=parent.status,
+                parent_complaint_id=parent.id, child_issue_key=issue_id,
+                jurisdiction_id=parent.jurisdiction_id,
+                ward_id=parent.ward_id,
+            )
+            session.add(child)
+            session.flush()
+            session.add(ComplaintEvent(
+                complaint_id=child.id, event_type="composite_child_created",
+                actor_subject="system:resolution_routing", resulting_state=child.status,
+                reason=f"Child ticket for detected issue {issue_id}; original citizen report remains on parent.",
+                visibility="internal",
+            ))
 
     def _finish_failure(
         self, job_id: UUID, run_id: UUID, error_code: str, *, retryable: bool
@@ -231,7 +414,8 @@ class ComplaintAnalysisWorker:
                 run.completed_at = now
             can_retry = retryable and job.attempt_count < job.max_attempts
             if can_retry:
-                delay = min(2**job.attempt_count, MAX_RETRY_DELAY_SECONDS)
+                base_delay = min(2**job.attempt_count, MAX_RETRY_DELAY_SECONDS)
+                delay = random.uniform(base_delay * 0.8, base_delay * 1.2)
                 job.status = "pending"
                 job.available_at = now + timedelta(seconds=delay)
             else:

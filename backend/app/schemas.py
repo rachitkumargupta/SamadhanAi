@@ -1,7 +1,8 @@
 from datetime import datetime
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from backend.app.agents.complaint_analyst import ComplaintAnalysis
 
@@ -28,11 +29,32 @@ class MonitoringCaseRegistration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     jurisdiction_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    jurisdiction_timezone: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)] | None = None
     department_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
     assigned_officer_subject: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
     sla_policy_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
     sla_policy_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
     sla_deadline_at: datetime
+
+    @field_validator("jurisdiction_timezone")
+    @classmethod
+    def validate_jurisdiction_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("jurisdiction_timezone must be a valid IANA timezone name") from None
+        return value
+
+
+class RoutingAssignmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    issue_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    department_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    officer_subject: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    sla_policy_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    override_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
 
 
 class ComplaintRead(BaseModel):
@@ -41,6 +63,8 @@ class ComplaintRead(BaseModel):
     public_reference: str
     description: str | None
     location_text: str | None
+    jurisdiction_id: str | None = None
+    ward_id: str | None = None
     status: str
     created_at: datetime
 
@@ -70,9 +94,12 @@ class ComplaintSubmissionRead(BaseModel):
     public_reference: str
     description: str | None
     location_text: str | None
+    jurisdiction_id: str | None = None
+    ward_id: str | None = None
     status: str
     analysis_status: str
     created_at: datetime
+    access_secret: str
 
 
 class ComplaintAnalysisStatusRead(BaseModel):
@@ -107,6 +134,8 @@ class ResolutionProofSubmissionRead(BaseModel):
     work_status: str
     verification_status: str
     verification_deadline_at: datetime
+    verification_timezone: str
+    timezone_fallback_used: bool
     citizen_proof_url: str
 
 
@@ -143,6 +172,7 @@ class VerificationReviewContextRead(BaseModel):
     resolution_proof_url: str
     citizen_dispute_reason: str | None = None
     late_citizen_responses: list[dict] = Field(default_factory=list)
+    complaint_events: list[dict] = Field(default_factory=list)
 
 
 class NotificationRead(BaseModel):
@@ -158,3 +188,59 @@ class NotificationPage(BaseModel):
     limit: int
     offset: int
     next_offset: int | None
+
+
+class StaffResourceScopeInput(BaseModel):
+    scope_type: Literal["jurisdiction", "ward", "department"]
+    jurisdiction_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    ward_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)] | None = None
+    department_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)] | None = None
+
+    @model_validator(mode="after")
+    def validate_scope_shape(self):
+        valid = (
+            self.scope_type == "jurisdiction" and self.ward_id is None and self.department_id is None
+            or self.scope_type == "ward" and self.ward_id is not None and self.department_id is None
+            or self.scope_type == "department" and self.ward_id is None and self.department_id is not None
+        )
+        if not valid:
+            raise ValueError("Scope fields must match the selected scope_type")
+        return self
+
+
+class StaffPrincipalCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    identity_subject: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    directory_subject: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)] | None = None
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+    role: Literal["officer", "department_administrator", "independent_reviewer", "senior_authority", "system_administrator", "policy_administrator"]
+    capabilities: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]] = Field(default_factory=list)
+    scopes: list[StaffResourceScopeInput] = Field(default_factory=list)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class StaffPrincipalUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] | None = None
+    role: Literal["officer", "department_administrator", "independent_reviewer", "senior_authority", "system_administrator", "policy_administrator"] | None = None
+    active: bool | None = None
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class StaffCapabilityGrantInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capability: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class StaffReviewDecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["accepted_as_recommendation", "requires_follow_up", "manual_review"]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class RoutingReviewDecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    issue_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    decision: Literal["approve", "reject"]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]

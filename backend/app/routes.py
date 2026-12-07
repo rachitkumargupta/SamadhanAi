@@ -2,11 +2,17 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, Response, UploadFile, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Path, Query, Request, Response, UploadFile, status
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from backend.app.database import get_session
+from backend.app.anonymous_access import (
+    access_secret_verifier,
+    authorized_complaint_by_secret,
+    enforce_rate_limit,
+    new_access_secret,
+)
 from backend.app.schemas import (
     ComplaintAnalysisStatusRead,
     ComplaintAnalysisReviewItem,
@@ -24,6 +30,8 @@ from backend.app.schemas import (
     NotificationRead,
     NotificationPage,
     MonitoringCaseRegistration,
+    RoutingAssignmentRequest,
+    StaffReviewDecisionInput,
 )
 from backend.app.agents.complaint_analyst import (
     MAX_IMAGE_BYTES,
@@ -34,18 +42,14 @@ from backend.app.security import (
     Actor,
     get_current_analyst_reviewer,
     get_current_citizen,
+    get_optional_citizen,
     get_current_resolution_officer,
     get_current_independent_verification_reviewer,
-    get_current_senior_verification_authority,
     get_current_notification_recipient,
     get_current_monitoring_registrar,
+    get_current_routing_assigner,
 )
-from backend.app.agents.monitoring_escalation import (
-    AuthorityCandidate,
-    EscalationEvent,
-    EscalationAgentError,
-    build_monitoring_escalation_agent,
-)
+from backend.app.staff_identity import get_current_escalation_reader, require_resource_scope, require_staff_role
 from backend.app.models import (
     Complaint,
     ComplaintEvent,
@@ -55,6 +59,15 @@ from backend.app.models import (
     MonitoringEvent,
     MonitoringJob,
     MonitoringNotification,
+    JurisdictionReference,
+    RoutingProposal,
+    RoutingDepartmentReference,
+    RoutingOfficerEligibility,
+    RoutingSLAPolicy,
+    StaffPrincipal,
+    StaffCapabilityGrant,
+    StaffResourceScope,
+    ComplaintStaffReview,
 )
 from backend.app.storage import PrivateLocalMediaStore
 from backend.app.services import (
@@ -66,9 +79,16 @@ from backend.app.services import (
     list_owned_complaints,
     media_object_is_referenced,
     submit_complaint_with_image,
+    sync_parent_complaint_status,
 )
-from backend.app.config import get_settings
-from backend.app.monitoring import MonitoringRegistrationError, record_resolution_submission, register_monitoring_case
+from backend.app.config import Settings, get_settings
+from backend.app.monitoring import (
+    MonitoringRegistrationError,
+    calculate_verification_deadline,
+    record_resolution_submission,
+    register_monitoring_case,
+)
+from backend.app.jurisdiction import resolve_location
 
 
 router = APIRouter(prefix="/api/v1/complaints", tags=["complaints"])
@@ -77,127 +97,214 @@ monitoring_router = APIRouter(prefix="/api/v1/staff/monitoring", tags=["monitori
 resolution_router = APIRouter(prefix="/api/v1/staff/complaints", tags=["resolution-proof"])
 verification_review_router = APIRouter(prefix="/api/v1/staff/verification-reviews", tags=["verification-review"])
 notifications_router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
+routing_router = APIRouter(prefix="/api/v1/staff/routing-proposals", tags=["resolution-routing"])
 
 
-@monitoring_router.post("/escalation-jobs/{job_id}")
-def process_monitoring_escalation_job(
-    job_id: UUID,
-    event_input: EscalationEvent,
+def _visible_routing_issues(session: Session, actor: Actor, complaint: Complaint | None, result: dict) -> list[dict]:
+    if complaint is None:
+        return []
+    if actor.can_access(complaint.jurisdiction_id, complaint.ward_id):
+        return list(result.get("issues", []))
+    visible = []
+    for item in result.get("issues", []):
+        recommendation = item.get("department_recommendation") or {}
+        label = recommendation.get("department_label")
+        if not label:
+            continue
+        department = session.scalar(select(RoutingDepartmentReference).where(
+            RoutingDepartmentReference.jurisdiction_id == complaint.jurisdiction_id,
+            RoutingDepartmentReference.display_name == label,
+            RoutingDepartmentReference.active.is_(True),
+            RoutingDepartmentReference.approved.is_(True),
+        ))
+        if department and actor.can_access(complaint.jurisdiction_id, complaint.ward_id, department.department_id):
+            visible.append(item)
+    return visible
+
+
+@routing_router.post("/{proposal_id}/assign")
+def authorize_routing_assignment(
+    proposal_id: UUID,
+    payload: RoutingAssignmentRequest,
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_analyst_reviewer),
+    actor: Actor = Depends(get_current_routing_assigner),
 ):
-    """Process one existing confirmed breach job and persist its Agent 3 proposal."""
-    job = session.scalar(
-        select(MonitoringJob).where(MonitoringJob.id == job_id).with_for_update()
-    )
-    if job is None or job.job_type != "agent3_sla_escalation":
-        raise HTTPException(status_code=404, detail="Escalation job was not found.")
-
-    stored_event = session.get(MonitoringEvent, job.event_id)
-    case = session.get(MonitoringCase, job.monitoring_case_id)
-    if (
-        stored_event is None
-        or case is None
-        or stored_event.monitoring_case_id != job.monitoring_case_id
-        or stored_event.event_type != "SLA_BREACHED"
-        or case.sla_status != "breached"
-        or event_input.event_type != "SLA_BREACHED"
-        or not event_input.breach_confirmed
-        or event_input.event_id != str(stored_event.id)
-    ):
-        raise HTTPException(status_code=422, detail="A matching confirmed SLA breach is required.")
-
-    if job.status == "succeeded" and job.result is not None:
-        return {"record_id": str(job.id), "agent3_output": job.result}
-    if job.status != "pending":
-        raise HTTPException(status_code=409, detail="Escalation job is not pending.")
-    if job.attempt_count >= job.max_attempts:
-        raise HTTPException(status_code=409, detail="Escalation job has exhausted its attempts.")
-
-    requested_ids = set()
-    try:
-        requested_ids = {UUID(item.authority_id) for item in event_input.escalation_hierarchy}
-    except ValueError:
-        raise HTTPException(status_code=422, detail="Authority IDs must be valid UUIDs.") from None
-
-    authorities = list(session.scalars(
-        select(MonitoringAuthority).where(
-            MonitoringAuthority.id.in_(requested_ids),
-            MonitoringAuthority.active.is_(True),
-            MonitoringAuthority.authority_type == "senior_authority",
-            MonitoringAuthority.jurisdiction_id == case.jurisdiction_id,
-            MonitoringAuthority.escalation_level > case.current_escalation_level,
-        )
-    )) if requested_ids else []
-    authorities = [
-        authority for authority in authorities
-        if authority.department_id in (case.department_id, None)
-    ]
-    if len(authorities) != len(requested_ids):
-        raise HTTPException(status_code=422, detail="All escalation authorities must be currently eligible.")
-
-    trusted_input = event_input.model_copy(update={
-        "event_id": str(stored_event.id),
-        "event_type": "SLA_BREACHED",
-        "breach_confirmed": True,
-        "complaint_reference": case.complaint_reference,
-        "ticket_reference": case.complaint_reference,
-        "ticket_state": case.work_status,
-        "sla_policy_id": case.sla_policy_id,
-        "sla_policy_version": case.sla_policy_version,
-        "deadline_utc": case.sla_deadline_at.isoformat(),
-        "breached_at_utc": (case.sla_breached_at or stored_event.occurred_at).isoformat(),
-        "escalation_hierarchy": [AuthorityCandidate(
-            authority_id=str(item.id),
-            display_name=item.display_name,
-            level=f"level_{item.escalation_level}",
-            eligibility_basis=item.eligibility_basis,
-        ) for item in authorities],
-    })
-
-    # Claim the job before calling the provider so the background worker will
-    # not claim this same pending item concurrently.
-    now = datetime.now(timezone.utc)
-    claim_owner = f"api-escalation:{actor.subject}:{uuid4()}"[:120]
-    job.status = "running"
-    job.attempt_count += 1
-    job.lease_owner = claim_owner
-    job.lease_expires_at = now + timedelta(seconds=180)
-    session.commit()
-
-    try:
-        proposal = build_monitoring_escalation_agent(get_settings()).handle(trusted_input)
-    except EscalationAgentError as exc:
-        session.refresh(job)
-        if job.status != "running" or job.lease_owner != claim_owner:
-            raise HTTPException(status_code=409, detail="Escalation job claim was lost.") from exc
-        job.status = "failed" if job.attempt_count >= job.max_attempts else "pending"
-        job.error_code = f"agent3_failed_{type(exc).__name__}"
-        job.lease_owner = None
-        job.lease_expires_at = None
-        if job.status == "failed":
-            job.completed_at = datetime.now(timezone.utc)
-        session.commit()
-        raise HTTPException(status_code=503, detail="Agent 3 could not process the escalation job.") from exc
-
-    session.refresh(job)
-    if job.status != "running" or job.lease_owner != claim_owner:
-        raise HTTPException(status_code=409, detail="Escalation job claim was lost.")
-    job.result = proposal.model_dump(mode="json")
-    job.status = "succeeded"
-    job.lease_owner = None
-    job.lease_expires_at = None
-    job.error_code = None
-    job.completed_at = datetime.now(timezone.utc)
-    session.add(MonitoringEvent(
-        monitoring_case_id=case.id,
-        event_type="AGENT3_ESCALATION_PROPOSAL_RECORDED",
-        idempotency_key=f"agent3-proposal:{job.id}",
-        data=proposal.model_dump(mode="json"),
+    """Authorize a human-selected assignment only against approved reference rows."""
+    require_staff_role(actor, "department_administrator")
+    proposal = session.scalar(select(RoutingProposal).where(RoutingProposal.id == proposal_id).with_for_update())
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Routing proposal was not found.")
+    result = proposal.result
+    item = next((x for x in result.get("issues", []) if x.get("issue_id") == payload.issue_id), None)
+    if item is None:
+        raise HTTPException(status_code=422, detail="Issue is not part of this proposal.")
+    is_composite = len(result.get("issues", [])) > 1
+    complaint = session.get(Complaint, proposal.complaint_id)
+    if is_composite:
+        complaint = session.scalar(select(Complaint).where(
+            Complaint.parent_complaint_id == proposal.complaint_id,
+            Complaint.child_issue_key == payload.issue_id,
+        ).with_for_update())
+    else:
+        complaint = session.scalar(select(Complaint).where(Complaint.id == proposal.complaint_id).with_for_update())
+    if complaint is None:
+        raise HTTPException(status_code=409, detail="The issue's child complaint is not available.")
+    require_staff_role(actor, "department_administrator")
+    if not complaint.jurisdiction_id:
+        raise HTTPException(status_code=409, detail={
+            "code": "routing_reference_unavailable",
+            "message": "No verified jurisdiction is available for this complaint.",
+        })
+    jurisdiction = session.get(JurisdictionReference, complaint.jurisdiction_id)
+    if jurisdiction is None or not jurisdiction.active:
+        raise HTTPException(status_code=409, detail={
+            "code": "routing_reference_unavailable",
+            "message": "The complaint jurisdiction is not active in the reference directory.",
+        })
+    recommendation = item.get("department_recommendation")
+    recommendation_label = recommendation.get("department_label") if isinstance(recommendation, dict) else None
+    department_row = session.scalar(select(RoutingDepartmentReference).where(
+        RoutingDepartmentReference.jurisdiction_id == complaint.jurisdiction_id,
+        RoutingDepartmentReference.department_id == payload.department_id,
+        RoutingDepartmentReference.approved.is_(True), RoutingDepartmentReference.active.is_(True),
+    ).with_for_update())
+    if department_row is None or not department_row.source_reference.strip():
+        raise HTTPException(status_code=409, detail={
+            "code": "routing_reference_unavailable",
+            "message": "An approved department reference is required.",
+        })
+    require_resource_scope(actor, jurisdiction_id=complaint.jurisdiction_id, ward_id=complaint.ward_id, department_id=department_row.department_id)
+    selected_label = " ".join((department_row.display_name if department_row else "").casefold().split())
+    recommended_label = " ".join((recommendation_label or "").casefold().split())
+    if selected_label != recommended_label and not payload.override_reason:
+        raise HTTPException(status_code=409, detail={
+            "code": "routing_recommendation_override_reason_required",
+            "message": "Provide a reason when assigning outside the model's department suggestion or when no suggestion is available.",
+        })
+    department = department_row
+    officer = session.scalar(select(RoutingOfficerEligibility).where(
+        RoutingOfficerEligibility.jurisdiction_id == complaint.jurisdiction_id,
+        RoutingOfficerEligibility.department_id == payload.department_id,
+        RoutingOfficerEligibility.officer_subject == payload.officer_subject,
+        RoutingOfficerEligibility.approved.is_(True), RoutingOfficerEligibility.active.is_(True),
+    ).with_for_update())
+    sla = session.scalar(select(RoutingSLAPolicy).where(
+        RoutingSLAPolicy.jurisdiction_id == complaint.jurisdiction_id,
+        RoutingSLAPolicy.department_id == payload.department_id,
+        RoutingSLAPolicy.policy_id == payload.sla_policy_id,
+        RoutingSLAPolicy.approved.is_(True), RoutingSLAPolicy.active.is_(True),
+    ).with_for_update())
+    if not department or not officer or not sla or not department.source_reference.strip() or not officer.source_reference.strip() or not sla.source_reference.strip():
+        raise HTTPException(status_code=409, detail={
+            "code": "routing_reference_unavailable",
+            "message": "Approved department, officer eligibility, and SLA references are required.",
+        })
+    latest_review = session.scalar(select(ComplaintStaffReview).where(
+        ComplaintStaffReview.routing_proposal_id == proposal.id,
+        ComplaintStaffReview.issue_id == payload.issue_id,
+        ComplaintStaffReview.review_type == "routing",
+    ).order_by(ComplaintStaffReview.created_at.desc(), ComplaintStaffReview.id.desc()).limit(1))
+    if latest_review is None or latest_review.decision != "approve":
+        raise HTTPException(status_code=409, detail={"code": "routing_proposal_not_approved", "message": "A scoped department administrator must approve this issue before assignment."})
+    assigned_principal = session.scalar(select(StaffPrincipal).where(
+        StaffPrincipal.directory_subject == officer.officer_subject,
+        StaffPrincipal.role == "officer",
+        StaffPrincipal.active.is_(True),
     ))
-    session.commit()
-    session.refresh(job)
-    return {"record_id": str(job.id), "agent3_output": proposal.model_dump(mode="json")}
+    if assigned_principal is None:
+        raise HTTPException(status_code=409, detail={"code": "officer_identity_not_provisioned", "message": "The selected officer reference is not mapped to an active staff identity."})
+    assigned_capability = session.scalar(select(StaffCapabilityGrant.id).where(
+        StaffCapabilityGrant.staff_principal_id == assigned_principal.id,
+        StaffCapabilityGrant.capability == "complaint:resolve",
+        StaffCapabilityGrant.revoked_at.is_(None),
+    ))
+    assigned_scopes = tuple(tuple(row) for row in session.execute(select(
+        StaffResourceScope.scope_type, StaffResourceScope.jurisdiction_id,
+        StaffResourceScope.ward_id, StaffResourceScope.department_id,
+    ).where(StaffResourceScope.staff_principal_id == assigned_principal.id)).all())
+    assigned_actor = Actor(
+        subject=assigned_principal.identity_subject, role=assigned_principal.role,
+        staff_id=assigned_principal.id, directory_subject=assigned_principal.directory_subject,
+        scopes=assigned_scopes,
+    )
+    if not assigned_capability or not assigned_actor.can_access(complaint.jurisdiction_id, complaint.ward_id, department_row.department_id):
+        raise HTTPException(status_code=409, detail={"code": "officer_scope_invalid", "message": "The selected officer has no active resolution grant and matching resource scope."})
+    existing = session.scalar(select(MonitoringCase).where(MonitoringCase.complaint_id == complaint.id).with_for_update())
+    if existing:
+        if (existing.department_id, existing.assigned_officer_subject, existing.sla_policy_id) != (payload.department_id, payload.officer_subject, payload.sla_policy_id):
+            raise HTTPException(status_code=409, detail="A different assignment is already active.")
+        return {"complaint_reference": complaint.public_reference, "monitoring_case_id": str(existing.id), "status": "already_assigned"}
+    if officer.workload >= officer.capacity:
+        raise HTTPException(status_code=409, detail="Selected officer has no recorded capacity available.")
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=sla.duration_seconds)
+    try:
+        case = register_monitoring_case(
+            session, complaint_id=complaint.id, complaint_reference=complaint.public_reference,
+            jurisdiction_id=complaint.jurisdiction_id, department_id=department.department_id,
+            jurisdiction_timezone=department.timezone_name,
+            assigned_officer_subject=officer.officer_subject, sla_policy_id=sla.policy_id,
+            sla_policy_version=sla.version, sla_deadline_at=deadline,
+        )
+        officer.workload += 1
+        previous_status = complaint.status
+        complaint.status = "assigned"
+        sync_parent_complaint_status(session, complaint, actor_subject=actor.subject)
+        session.add(ComplaintEvent(
+            complaint_id=complaint.id, event_type="routing_assignment_authorized",
+            actor_subject=actor.subject, previous_state=previous_status,
+            resulting_state=complaint.status,
+            reason=(
+                f"Staff-authorized assignment using approved reference rows; routing proposal {proposal_id}."
+                + (f" Override reason: {payload.override_reason}" if payload.override_reason else "")
+            ),
+            visibility="internal",
+        ))
+        session.commit()
+    except MonitoringRegistrationError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"complaint_reference": case.complaint_reference, "monitoring_case_id": str(case.id), "status": "assigned", "sla_deadline_at": case.sla_deadline_at.isoformat()}
+
+
+@routing_router.get("/{proposal_id}")
+def read_routing_proposal(
+    proposal_id: UUID,
+    session: Session = Depends(get_session),
+    actor: Actor = Depends(get_current_routing_assigner),
+):
+    require_staff_role(actor, "department_administrator")
+    proposal = session.get(RoutingProposal, proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Routing proposal was not found.")
+    complaint = session.get(Complaint, proposal.complaint_id)
+    visible = _visible_routing_issues(session, actor, complaint, proposal.result)
+    if not visible:
+        raise HTTPException(404, detail="Routing proposal was not found.")
+    return {**proposal.result, "issues": visible}
+
+
+@routing_router.get("")
+def list_complaint_routing_proposals(
+    public_reference: str | None = Query(default=None, min_length=1, max_length=32),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    session: Session = Depends(get_session),
+    actor: Actor = Depends(get_current_routing_assigner),
+):
+    require_staff_role(actor, "department_administrator")
+    statement = select(RoutingProposal, Complaint).join(Complaint, Complaint.id == RoutingProposal.complaint_id)
+    if public_reference:
+        statement = statement.where(Complaint.public_reference == public_reference)
+    rows = list(session.execute(statement.order_by(RoutingProposal.created_at.desc(), RoutingProposal.id.desc()).limit(1000)))
+    items = []
+    for item, complaint in rows:
+        visible = _visible_routing_issues(session, actor, complaint, item.result)
+        if visible:
+            items.append({"proposal_id": str(item.id), "public_reference": complaint.public_reference, "jurisdiction_id": complaint.jurisdiction_id, "ward_id": complaint.ward_id, "created_at": item.created_at.isoformat(), "result": {**item.result, "issues": visible}})
+    page = items[offset:offset + limit + 1]
+    more = len(page) > limit
+    page = page[:limit]
+    return {"public_reference": public_reference, "items": page, "limit": limit, "offset": offset, "next_offset": offset + limit if more else None}
 
 
 @monitoring_router.put("/cases/{public_reference}")
@@ -217,12 +324,56 @@ def register_agent3_monitoring_case(
     )
     if complaint is None:
         raise HTTPException(status_code=404, detail="Complaint was not found.")
+    require_staff_role(actor, "department_administrator")
+    if complaint.jurisdiction_id != payload.jurisdiction_id:
+        raise HTTPException(status_code=409, detail="The monitoring jurisdiction does not match the complaint.")
+    require_resource_scope(actor, jurisdiction_id=complaint.jurisdiction_id, ward_id=complaint.ward_id, department_id=payload.department_id)
+    department = session.scalar(select(RoutingDepartmentReference).where(
+        RoutingDepartmentReference.jurisdiction_id == complaint.jurisdiction_id,
+        RoutingDepartmentReference.department_id == payload.department_id,
+        RoutingDepartmentReference.approved.is_(True), RoutingDepartmentReference.active.is_(True),
+    ))
+    officer_ref = session.scalar(select(RoutingOfficerEligibility).where(
+        RoutingOfficerEligibility.jurisdiction_id == complaint.jurisdiction_id,
+        RoutingOfficerEligibility.department_id == payload.department_id,
+        RoutingOfficerEligibility.officer_subject == payload.assigned_officer_subject,
+        RoutingOfficerEligibility.approved.is_(True), RoutingOfficerEligibility.active.is_(True),
+    ))
+    sla = session.scalar(select(RoutingSLAPolicy).where(
+        RoutingSLAPolicy.jurisdiction_id == complaint.jurisdiction_id,
+        RoutingSLAPolicy.department_id == payload.department_id,
+        RoutingSLAPolicy.policy_id == payload.sla_policy_id,
+        RoutingSLAPolicy.version == payload.sla_policy_version,
+        RoutingSLAPolicy.approved.is_(True), RoutingSLAPolicy.active.is_(True),
+    ))
+    officer_principal = session.scalar(select(StaffPrincipal).where(
+        StaffPrincipal.directory_subject == payload.assigned_officer_subject,
+        StaffPrincipal.role == "officer", StaffPrincipal.active.is_(True),
+    ))
+    officer_grant = session.scalar(select(StaffCapabilityGrant.id).join(
+        StaffPrincipal, StaffPrincipal.id == StaffCapabilityGrant.staff_principal_id
+    ).where(
+        StaffPrincipal.directory_subject == payload.assigned_officer_subject,
+        StaffPrincipal.active.is_(True),
+        StaffCapabilityGrant.capability == "complaint:resolve",
+        StaffCapabilityGrant.revoked_at.is_(None),
+    ))
+    if not department or not officer_ref or not sla or not officer_principal or not officer_grant:
+        raise HTTPException(409, detail="Approved department, officer identity, eligibility and SLA references are required.")
+    officer_scope_rows = tuple(session.execute(select(
+        StaffResourceScope.scope_type, StaffResourceScope.jurisdiction_id,
+        StaffResourceScope.ward_id, StaffResourceScope.department_id,
+    ).where(StaffResourceScope.staff_principal_id == officer_principal.id)).tuples())
+    officer_actor = Actor(subject=officer_principal.identity_subject, role=officer_principal.role, scopes=officer_scope_rows)
+    if not officer_actor.can_access(complaint.jurisdiction_id, complaint.ward_id, payload.department_id):
+        raise HTTPException(409, detail="The assigned officer lacks the matching resource scope.")
     try:
         case = register_monitoring_case(
             session,
             complaint_id=complaint.id,
             complaint_reference=complaint.public_reference,
             jurisdiction_id=payload.jurisdiction_id,
+            jurisdiction_timezone=payload.jurisdiction_timezone,
             department_id=payload.department_id,
             assigned_officer_subject=payload.assigned_officer_subject,
             sla_policy_id=payload.sla_policy_id,
@@ -248,12 +399,26 @@ def register_agent3_monitoring_case(
 def read_monitoring_escalation_job(
     job_id: UUID,
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_analyst_reviewer),
+    actor: Actor = Depends(get_current_escalation_reader),
 ):
     """Return the status and saved proposal for one Agent 3 escalation job."""
     job = session.get(MonitoringJob, job_id)
     if job is None or job.job_type != "agent3_sla_escalation":
         raise HTTPException(status_code=404, detail="Escalation job was not found.")
+    require_staff_role(actor, "senior_authority")
+    case = session.get(MonitoringCase, job.monitoring_case_id)
+    complaint = session.get(Complaint, case.complaint_id) if case else None
+    if case is None or complaint is None or case.senior_authority_subject != actor.directory_subject:
+        raise HTTPException(404, detail="Assigned escalation item was not found.")
+    authority = session.scalar(select(MonitoringAuthority.id).where(
+        MonitoringAuthority.subject == actor.directory_subject,
+        MonitoringAuthority.authority_type == "senior_authority",
+        MonitoringAuthority.jurisdiction_id == case.jurisdiction_id,
+        MonitoringAuthority.active.is_(True),
+    ))
+    if authority is None:
+        raise HTTPException(404, detail="Assigned escalation item was not found.")
+    require_resource_scope(actor, jurisdiction_id=case.jurisdiction_id, ward_id=complaint.ward_id, department_id=case.department_id)
 
     proposal_events = list(session.scalars(
         select(MonitoringEvent)
@@ -280,6 +445,45 @@ def read_monitoring_escalation_job(
     }
 
 
+@monitoring_router.get("/escalation-jobs")
+def list_monitoring_escalation_jobs(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    session: Session = Depends(get_session),
+    actor: Actor = Depends(get_current_escalation_reader),
+):
+    """List only escalation work assigned to the active, scoped senior authority."""
+    require_staff_role(actor, "senior_authority")
+    authority_ids = select(MonitoringAuthority.id).where(
+        MonitoringAuthority.subject == actor.directory_subject,
+        MonitoringAuthority.authority_type == "senior_authority",
+        MonitoringAuthority.active.is_(True),
+    )
+    if session.scalar(authority_ids.limit(1)) is None:
+        raise HTTPException(403, detail={"code": "authority_not_active", "message": "An active senior authority reference is required."})
+    rows = list(session.execute(
+        select(MonitoringJob, MonitoringCase, Complaint)
+        .join(MonitoringCase, MonitoringCase.id == MonitoringJob.monitoring_case_id)
+        .join(Complaint, Complaint.id == MonitoringCase.complaint_id)
+        .where(
+            MonitoringJob.job_type == "agent3_sla_escalation",
+            MonitoringCase.senior_authority_subject == actor.directory_subject,
+        )
+        .order_by(MonitoringJob.created_at.desc(), MonitoringJob.id.desc())
+        .limit(1000)
+    ))
+    visible = []
+    for job, case, complaint in rows:
+        require_resource_scope(actor, jurisdiction_id=case.jurisdiction_id, ward_id=complaint.ward_id, department_id=case.department_id)
+        visible.append({"job_id": str(job.id), "complaint_reference": case.complaint_reference, "status": job.status,
+            "escalation_level": case.current_escalation_level, "sla_status": case.sla_status,
+            "result": job.result, "created_at": job.created_at})
+    page = visible[offset:offset + limit + 1]
+    more = len(page) > limit
+    page = page[:limit]
+    return {"items": page, "limit": limit, "offset": offset, "next_offset": offset + limit if more else None}
+
+
 @staff_router.get("/reviews", response_model=ComplaintAnalysisReviewPage)
 def read_analysis_review_queue(
     limit: int = Query(default=20, ge=1, le=100),
@@ -287,7 +491,8 @@ def read_analysis_review_queue(
     session: Session = Depends(get_session),
     actor: Actor = Depends(get_current_analyst_reviewer),
 ) -> ComplaintAnalysisReviewPage:
-    rows, has_more = list_analysis_review_items(session, offset=offset, limit=limit)
+    require_staff_role(actor, "department_administrator")
+    rows, has_more = list_analysis_review_items(session, offset=offset, limit=limit, scopes=list(actor.scopes))
     return ComplaintAnalysisReviewPage(
         items=[
             ComplaintAnalysisReviewItem(
@@ -313,6 +518,11 @@ def read_analysis_review_image(
     session: Session = Depends(get_session),
     actor: Actor = Depends(get_current_analyst_reviewer),
 ) -> Response:
+    require_staff_role(actor, "department_administrator")
+    complaint = session.scalar(select(Complaint).where(Complaint.public_reference == public_reference))
+    if complaint is None:
+        raise HTTPException(404, detail={"code": "not_found", "message": "Review evidence was not found."})
+    require_resource_scope(actor, jurisdiction_id=complaint.jurisdiction_id, ward_id=complaint.ward_id)
     media = get_complaint_media(session, public_reference=public_reference)
     if media is None:
         raise HTTPException(
@@ -357,9 +567,12 @@ def submit_resolution_proof(
     if case is None:
         image.file.close()
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned work item was not found."})
-    if case.assigned_officer_subject != actor.subject:
+    complaint = session.get(Complaint, case.complaint_id)
+    if case.assigned_officer_subject != actor.directory_subject:
         image.file.close()
         raise HTTPException(status_code=403, detail={"code": "assignment_required", "message": "Only the assigned officer can submit proof."})
+    require_staff_role(actor, "officer")
+    require_resource_scope(actor, jurisdiction_id=case.jurisdiction_id, ward_id=complaint.ward_id if complaint else None, department_id=case.department_id)
 
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdecimal() and int(content_length) > MAX_IMAGE_BYTES + 256_000:
@@ -387,7 +600,21 @@ def submit_resolution_proof(
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Complaint was not found."})
 
     now = datetime.now(timezone.utc)
-    deadline = now + timedelta(hours=settings.citizen_verification_window_hours)
+    try:
+        deadline, verification_timezone, timezone_fallback_used = calculate_verification_deadline(
+            now,
+            case.jurisdiction_timezone,
+            calendar_days=settings.citizen_verification_overdue_calendar_days,
+        )
+    except MonitoringRegistrationError as exc:
+        try:
+            media_store.delete(object_key)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "verification_deadline_unavailable", "message": str(exc)},
+        ) from exc
     previous_status = complaint.status
     try:
         session.add(ComplaintMedia(
@@ -409,6 +636,7 @@ def submit_resolution_proof(
             submitted_at=now,
         )
         complaint.status = "resolved_pending_verification"
+        sync_parent_complaint_status(session, complaint)
         session.add(ComplaintEvent(
             complaint_id=complaint.id,
             event_type="resolution_proof_submitted",
@@ -446,6 +674,8 @@ def submit_resolution_proof(
         work_status="resolution_submitted",
         verification_status="not_started",
         verification_deadline_at=deadline,
+        verification_timezone=verification_timezone,
+        timezone_fallback_used=timezone_fallback_used,
         citizen_proof_url=f"/api/v1/complaints/{complaint.public_reference}/verification-proof",
     )
 
@@ -472,15 +702,61 @@ def _read_resolution_proof(session: Session, case: MonitoringCase) -> Response:
     })
 
 
+def _require_complaint_access(
+    *,
+    request: Request,
+    session: Session,
+    public_reference: str,
+    access_secret: str | None,
+    actor: Actor | None,
+    settings: Settings,
+) -> tuple[Complaint, Actor]:
+    """Authorize either a legacy registered-citizen JWT or the complaint secret."""
+    if actor is not None:
+        complaint = get_owned_complaint(
+            session,
+            public_reference=public_reference,
+            actor_subject=actor.subject,
+        )
+        if complaint is not None:
+            return complaint, actor
+
+    client_host = request.client.host if request.client is not None else "unknown"
+    credential = authorized_complaint_by_secret(
+        session,
+        public_reference=public_reference,
+        secret=access_secret,
+        client_host=client_host,
+        settings=settings,
+    )
+    if credential is not None:
+        complaint, _ = credential
+        return complaint, Actor(subject=complaint.owner_subject, role="citizen")
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={"code": "not_found", "message": "Complaint was not found."},
+    )
+
+
 @router.get("/{public_reference}/verification-proof")
 def read_citizen_resolution_proof(
+    request: Request,
+    response: Response,
     public_reference: str = Path(max_length=32),
+    access_secret: str | None = Header(default=None, alias="X-Complaint-Access-Token"),
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_citizen),
+    settings: Settings = Depends(get_settings),
+    actor: Actor | None = Depends(get_optional_citizen),
 ) -> Response:
-    complaint = get_owned_complaint(session, public_reference=public_reference, actor_subject=actor.subject)
-    if complaint is None:
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Complaint was not found."})
+    response.headers["Cache-Control"] = "private, no-store"
+    complaint, _ = _require_complaint_access(
+        request=request,
+        session=session,
+        public_reference=public_reference,
+        access_secret=access_secret,
+        actor=actor,
+        settings=settings,
+    )
     case = session.scalar(select(MonitoringCase).where(MonitoringCase.complaint_id == complaint.id))
     if case is None or case.verification_status not in {"not_started", "pending_citizen", "review_required", "disputed", "approved"}:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Resolution proof was not found."})
@@ -530,54 +806,80 @@ def _add_verification_notification(
     ))
 
 
-def _available_senior_authority(session: Session, case: MonitoringCase) -> MonitoringAuthority | None:
-    if case.senior_authority_subject:
-        assigned = session.scalar(select(MonitoringAuthority).where(
-            MonitoringAuthority.subject == case.senior_authority_subject,
-            MonitoringAuthority.active.is_(True),
-            MonitoringAuthority.authority_type == "senior_authority",
-            MonitoringAuthority.jurisdiction_id == case.jurisdiction_id,
-            MonitoringAuthority.department_id == case.department_id,
-        ))
+def _available_independent_reviewer(session: Session, case: MonitoringCase) -> MonitoringAuthority | None:
+    complaint = session.get(Complaint, case.complaint_id)
+    authority_query = select(MonitoringAuthority).join(
+        StaffPrincipal, StaffPrincipal.directory_subject == MonitoringAuthority.subject,
+    ).join(StaffCapabilityGrant, StaffCapabilityGrant.staff_principal_id == StaffPrincipal.id).join(
+        StaffResourceScope, StaffResourceScope.staff_principal_id == StaffPrincipal.id,
+    ).where(
+        MonitoringAuthority.active.is_(True),
+        MonitoringAuthority.authority_type == "independent_reviewer",
+        MonitoringAuthority.jurisdiction_id == case.jurisdiction_id,
+        MonitoringAuthority.department_id.is_(None),
+        MonitoringAuthority.subject != case.assigned_officer_subject,
+        StaffPrincipal.active.is_(True), StaffPrincipal.role == "independent_reviewer",
+        StaffCapabilityGrant.capability == "complaint_verification:review",
+        StaffCapabilityGrant.revoked_at.is_(None),
+        or_(
+            and_(StaffResourceScope.scope_type == "jurisdiction", StaffResourceScope.jurisdiction_id == case.jurisdiction_id),
+            and_(StaffResourceScope.scope_type == "ward", StaffResourceScope.jurisdiction_id == case.jurisdiction_id,
+                 StaffResourceScope.ward_id == (complaint.ward_id if complaint else None)),
+            and_(StaffResourceScope.scope_type == "department", StaffResourceScope.jurisdiction_id == case.jurisdiction_id,
+                 StaffResourceScope.department_id == case.department_id),
+        ),
+    )
+    if case.independent_reviewer_subject:
+        assigned = session.scalar(authority_query.where(
+            MonitoringAuthority.subject == case.independent_reviewer_subject,
+        ).with_for_update())
         if assigned is not None:
             return assigned
-    return session.scalar(
-        select(MonitoringAuthority)
-        .where(
-            MonitoringAuthority.active.is_(True),
-            MonitoringAuthority.authority_type == "senior_authority",
-            MonitoringAuthority.jurisdiction_id == case.jurisdiction_id,
-            MonitoringAuthority.department_id == case.department_id,
-            MonitoringAuthority.escalation_level > case.current_escalation_level,
-        )
+    return session.scalar(authority_query
         .order_by(MonitoringAuthority.escalation_level, MonitoringAuthority.id)
         .limit(1)
+        .with_for_update()
     )
 
 
 @router.post("/{public_reference}/verification-decision", response_model=VerificationDecisionRead)
 def submit_citizen_verification_decision(
     request: Request,
+    response: Response,
     decision: CitizenVerificationDecision,
     public_reference: str = Path(max_length=32),
+    access_secret: str | None = Header(default=None, alias="X-Complaint-Access-Token"),
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_citizen),
+    settings: Settings = Depends(get_settings),
+    actor: Actor | None = Depends(get_optional_citizen),
 ) -> VerificationDecisionRead:
+    response.headers["Cache-Control"] = "private, no-store"
+    _, actor = _require_complaint_access(
+        request=request,
+        session=session,
+        public_reference=public_reference,
+        access_secret=access_secret,
+        actor=actor,
+        settings=settings,
+    )
     case, complaint = _locked_complaint_case(session, public_reference)
-    if case is None or complaint.owner_subject != actor.subject:
+    if case is None or complaint is None or complaint.owner_subject != actor.subject:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Complaint was not found."})
     if case.verification_deadline_at is None or case.resolution_evidence_ref is None:
         raise HTTPException(status_code=409, detail={"code": "verification_not_ready", "message": "Resolution proof is not awaiting a citizen decision."})
-    if case.verification_status not in {"not_started", "pending_citizen", "review_required"}:
+    if case.verification_status not in {"not_started", "pending_citizen", "review_required", "disputed"}:
         raise HTTPException(status_code=409, detail={"code": "verification_not_pending", "message": "This case is no longer awaiting a citizen decision."})
 
     if decision.decision == "dispute" and not (decision.reason and decision.reason.strip()):
         raise HTTPException(status_code=422, detail={"code": "dispute_reason_required", "message": "Add a short reason for disputing the resolution."})
 
     now = datetime.now(timezone.utc)
-    is_review_active = case.verification_status == "review_required"
-    window_open = now <= case.verification_deadline_at
-    if is_review_active or not window_open:
+    is_review_active = case.verification_status in {"review_required", "disputed"}
+    # The overdue worker and this row-locked endpoint serialize on the same
+    # MonitoringCase. If the citizen wins before reviewer assignment, apply
+    # ordinary verification rules even when the nominal deadline has passed.
+    # Once review is active, preserve the response as reviewer input instead.
+    if is_review_active:
         event = _add_verification_event(session, case, "CITIZEN_LATE_VERIFICATION_RESPONSE", {
             "decision": decision.decision,
             "reason": decision.reason,
@@ -619,6 +921,7 @@ def submit_citizen_verification_decision(
         case.verification_status = "approved"
         case.work_status = "closed"
         complaint.status = "closed"
+        sync_parent_complaint_status(session, complaint)
         event = _add_verification_event(session, case, "CITIZEN_VERIFICATION_CONFIRMED", {
             "decision": "confirm",
             "decided_by": actor.subject,
@@ -628,26 +931,27 @@ def submit_citizen_verification_decision(
         message = "Your confirmation was recorded and the complaint is closed."
         citizen_event = "citizen_confirmed_resolution"
     else:
-        authority = _available_senior_authority(session, case)
+        authority = _available_independent_reviewer(session, case)
         if authority is None:
-            raise HTTPException(status_code=503, detail={"code": "senior_authority_unavailable", "message": "No eligible senior authority is configured for this department and jurisdiction."})
+            raise HTTPException(status_code=503, detail={"code": "independent_reviewer_unavailable", "message": "No eligible independent reviewer is configured for this jurisdiction."})
         case.verification_status = "disputed"
         case.work_status = "disputed"
-        case.senior_authority_subject = authority.subject
+        case.independent_reviewer_subject = authority.subject
         complaint.status = "verification_disputed"
+        sync_parent_complaint_status(session, complaint)
         event = _add_verification_event(session, case, "CITIZEN_VERIFICATION_DISPUTED", {
             "decision": "dispute",
             "reason": decision.reason.strip(),
             "decided_by": actor.subject,
-            "senior_authority_subject": authority.subject,
+            "independent_reviewer_subject": authority.subject,
             "decided_at": now.isoformat(),
         }, now)
         _add_verification_notification(session, case, recipient=authority.subject,
             notification_type="citizen_disputed_resolution",
             payload={"complaint_reference": public_reference, "reason": decision.reason.strip()},
             event=event, now=now)
-        action = "sent_to_senior_authority"
-        message = "Your dispute was sent to the assigned senior authority. The complaint remains open."
+        action = "sent_to_independent_reviewer"
+        message = "Your dispute was sent to an independent reviewer. The complaint remains open."
         citizen_event = "citizen_disputed_resolution"
 
     session.add(ComplaintEvent(
@@ -680,22 +984,17 @@ def _apply_authority_verification_decision(
     decision: VerificationAuthorityDecision,
     session: Session,
     actor: Actor,
-    *,
-    independent_reviewer: bool,
 ) -> VerificationDecisionRead:
     case, complaint = _locked_complaint_case(session, public_reference)
     if case is None:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Verification case was not found."})
-    if independent_reviewer:
-        if case.independent_reviewer_subject != actor.subject or case.verification_status != "review_required":
-            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned verification review was not found."})
-        event_type = "INDEPENDENT_REVIEWER_VERIFICATION_DECIDED"
-        actor_label = "independent_reviewer"
-    else:
-        if case.senior_authority_subject != actor.subject or case.verification_status != "disputed":
-            raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned senior-authority dispute was not found."})
-        event_type = "SENIOR_AUTHORITY_VERIFICATION_DECIDED"
-        actor_label = "senior_authority"
+    if case.independent_reviewer_subject != actor.directory_subject or case.verification_status not in {"review_required", "disputed"}:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned verification review was not found."})
+    require_staff_role(actor, "independent_reviewer")
+    _require_active_reviewer(session, actor, case)
+    require_resource_scope(actor, jurisdiction_id=case.jurisdiction_id, ward_id=complaint.ward_id, department_id=case.department_id)
+    event_type = "INDEPENDENT_REVIEWER_VERIFICATION_DECIDED"
+    actor_label = "independent_reviewer"
 
     now = datetime.now(timezone.utc)
     previous_status = complaint.status
@@ -712,6 +1011,7 @@ def _apply_authority_verification_decision(
         case.verification_status = "approved"
         case.work_status = "closed"
         complaint.status = "closed"
+        sync_parent_complaint_status(session, complaint)
         action = "closed"
         citizen_event = "verification_review_confirmed_completion"
         message = "The work was confirmed as complete and the complaint is closed."
@@ -719,12 +1019,15 @@ def _apply_authority_verification_decision(
     else:
         case.work_status = "in_progress"
         case.verification_status = "not_started"
+        case.verification_started_at = None
         case.verification_deadline_at = None
+        case.verification_reminder_sent_at = None
         case.resolution_evidence_ref = None
         case.verification_routed_at = None
         case.independent_reviewer_subject = None
         case.work_completed_at = None
         complaint.status = "in_progress"
+        sync_parent_complaint_status(session, complaint)
         action = "returned_to_officer"
         citizen_event = "verification_review_returned_work_for_rework"
         message = "The work was returned to the assigned officer for further action. The complaint remains open."
@@ -749,8 +1052,8 @@ def _apply_authority_verification_decision(
             notification_type=notification_type,
             payload={"complaint_reference": public_reference, "reason": decision.reason.strip()},
             event=event, now=now)
-        if independent_reviewer and case.senior_authority_subject:
-            _add_verification_notification(session, case, recipient=case.senior_authority_subject,
+        if case.independent_reviewer_subject:
+            _add_verification_notification(session, case, recipient=case.independent_reviewer_subject,
                 notification_type="independent_review_found_work_incomplete",
                 payload={"complaint_reference": public_reference, "reason": decision.reason.strip()},
                 event=event, now=now)
@@ -790,11 +1093,7 @@ def _citizen_dispute_reason(session: Session, case: MonitoringCase) -> str | Non
 
 
 def _verification_context(session: Session, complaint: Complaint, case: MonitoringCase) -> VerificationReviewContextRead:
-    proof_path = (
-        f"/api/v1/staff/complaints/{case.complaint_reference}/verification-proof"
-        if case.verification_status == "disputed"
-        else f"/api/v1/staff/verification-reviews/{case.complaint_reference}/proof"
-    )
+    proof_path = f"/api/v1/staff/verification-reviews/{case.complaint_reference}/proof"
     return VerificationReviewContextRead(
         public_reference=case.complaint_reference,
         complaint_status=complaint.status,
@@ -807,19 +1106,30 @@ def _verification_context(session: Session, complaint: Complaint, case: Monitori
         resolution_proof_url=proof_path,
         citizen_dispute_reason=_citizen_dispute_reason(session, case),
         late_citizen_responses=_late_citizen_responses(session, case),
+        complaint_events=[{
+            "event_type": event.event_type,
+            "occurred_at": event.occurred_at,
+            "previous_state": event.previous_state,
+            "resulting_state": event.resulting_state,
+            "reason": event.reason,
+        } for event in session.scalars(select(ComplaintEvent).where(
+            ComplaintEvent.complaint_id == complaint.id,
+            ComplaintEvent.visibility.in_(("citizen", "internal")),
+        ).order_by(ComplaintEvent.occurred_at, ComplaintEvent.id))],
     )
 
 
-@resolution_router.get("/{public_reference}/verification-review", response_model=VerificationReviewContextRead)
-def read_senior_authority_verification_case(
-    public_reference: str = Path(max_length=32),
-    session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_senior_verification_authority),
-) -> VerificationReviewContextRead:
-    case, complaint = _locked_complaint_case(session, public_reference)
-    if case is None or case.senior_authority_subject != actor.subject or case.verification_status != "disputed":
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned senior-authority dispute was not found."})
-    return _verification_context(session, complaint, case)
+def _require_active_reviewer(session: Session, actor: Actor, case: MonitoringCase) -> None:
+    authority = session.scalar(select(MonitoringAuthority).where(
+        MonitoringAuthority.subject == actor.directory_subject,
+        MonitoringAuthority.authority_type == "independent_reviewer",
+        MonitoringAuthority.jurisdiction_id == case.jurisdiction_id,
+        MonitoringAuthority.department_id.is_(None),
+        MonitoringAuthority.active.is_(True),
+        MonitoringAuthority.subject != case.assigned_officer_subject,
+    ))
+    if authority is None:
+        raise HTTPException(404, detail="Assigned independent reviewer was not found.")
 
 
 @verification_review_router.get("/{public_reference}", response_model=VerificationReviewContextRead)
@@ -829,37 +1139,12 @@ def read_independent_reviewer_case(
     actor: Actor = Depends(get_current_independent_verification_reviewer),
 ) -> VerificationReviewContextRead:
     case, complaint = _locked_complaint_case(session, public_reference)
-    if case is None or case.independent_reviewer_subject != actor.subject or case.verification_status != "review_required":
+    if case is None or case.independent_reviewer_subject != actor.directory_subject or case.verification_status not in {"review_required", "disputed"}:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned verification review was not found."})
+    require_staff_role(actor, "independent_reviewer")
+    _require_active_reviewer(session, actor, case)
+    require_resource_scope(actor, jurisdiction_id=case.jurisdiction_id, ward_id=complaint.ward_id, department_id=case.department_id)
     return _verification_context(session, complaint, case)
-
-
-@resolution_router.get("/{public_reference}/verification-proof")
-def read_senior_authority_proof(
-    public_reference: str = Path(max_length=32),
-    session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_senior_verification_authority),
-) -> Response:
-    case = session.scalar(
-        select(MonitoringCase)
-        .join(Complaint, Complaint.id == MonitoringCase.complaint_id)
-        .where(Complaint.public_reference == public_reference)
-    )
-    if case is None or case.senior_authority_subject != actor.subject or case.verification_status != "disputed":
-        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned disputed proof was not found."})
-    return _read_resolution_proof(session, case)
-
-
-@resolution_router.post("/{public_reference}/verification-decision", response_model=VerificationDecisionRead)
-def decide_disputed_verification(
-    request: Request,
-    decision: VerificationAuthorityDecision,
-    public_reference: str = Path(max_length=32),
-    session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_senior_verification_authority),
-) -> VerificationDecisionRead:
-    """Assigned senior authority confirms proof or returns the work for rework."""
-    return _apply_authority_verification_decision(request, public_reference, decision, session, actor, independent_reviewer=False)
 
 
 @verification_review_router.post("/{public_reference}/decision", response_model=VerificationDecisionRead)
@@ -871,7 +1156,7 @@ def decide_overdue_verification(
     actor: Actor = Depends(get_current_independent_verification_reviewer),
 ) -> VerificationDecisionRead:
     """Assigned independent reviewer decides whether proof demonstrates completion."""
-    return _apply_authority_verification_decision(request, public_reference, decision, session, actor, independent_reviewer=True)
+    return _apply_authority_verification_decision(request, public_reference, decision, session, actor)
 
 
 @verification_review_router.get("/{public_reference}/proof")
@@ -885,8 +1170,12 @@ def read_independent_reviewer_proof(
         .join(Complaint, Complaint.id == MonitoringCase.complaint_id)
         .where(Complaint.public_reference == public_reference)
     )
-    if case is None or case.independent_reviewer_subject != actor.subject or case.verification_status != "review_required":
+    if case is None or case.independent_reviewer_subject != actor.directory_subject or case.verification_status not in {"review_required", "disputed"}:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Assigned verification proof was not found."})
+    require_staff_role(actor, "independent_reviewer")
+    _require_active_reviewer(session, actor, case)
+    complaint = session.get(Complaint, case.complaint_id)
+    require_resource_scope(actor, jurisdiction_id=case.jurisdiction_id, ward_id=complaint.ward_id if complaint else None, department_id=case.department_id)
     return _read_resolution_proof(session, case)
 
 
@@ -919,9 +1208,10 @@ def read_notification_inbox(
     actor: Actor = Depends(get_current_notification_recipient),
 ) -> NotificationPage:
     """Return only notification rows addressed to the authenticated subject."""
-    statement = select(MonitoringNotification).where(
-        MonitoringNotification.recipient_subject == actor.subject
-    )
+    recipient_subjects = {actor.subject}
+    if actor.directory_subject:
+        recipient_subjects.add(actor.directory_subject)
+    statement = select(MonitoringNotification).where(MonitoringNotification.recipient_subject.in_(recipient_subjects))
     if unread_only:
         statement = statement.where(MonitoringNotification.read_at.is_(None))
     rows = list(session.scalars(
@@ -957,7 +1247,7 @@ def mark_notification_read(
         select(MonitoringNotification)
         .where(
             MonitoringNotification.id == notification_id,
-            MonitoringNotification.recipient_subject == actor.subject,
+            MonitoringNotification.recipient_subject.in_({actor.subject, actor.directory_subject} if actor.directory_subject else {actor.subject}),
         )
         .with_for_update()
     )
@@ -979,12 +1269,23 @@ def mark_notification_read(
 @router.post("", response_model=ComplaintSubmissionRead, status_code=status.HTTP_201_CREATED)
 def create_complaint(
     request: Request,
+    response: Response,
     image: UploadFile = File(...),
     description: str | None = Form(default=None, max_length=5000),
     location_text: str | None = Form(default=None, max_length=500),
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_citizen),
+    settings: Settings = Depends(get_settings),
 ) -> ComplaintSubmissionRead:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    client_host = request.client.host if request.client is not None else "unknown"
+    enforce_rate_limit(
+        session,
+        client_host=client_host,
+        bucket="complaint-submit",
+        limit=settings.anonymous_submission_rate_limit,
+        settings=settings,
+    )
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdecimal() and int(content_length) > MAX_IMAGE_BYTES + 256_000:
         image.file.close()
@@ -1000,7 +1301,11 @@ def create_complaint(
             status_code=422,
             detail={"code": "invalid_image", "message": str(exc)},
         ) from exc
-    settings = get_settings()
+    access_secret = new_access_secret()
+    verifier = access_secret_verifier(access_secret, settings)
+    credential_created_at = datetime.now(timezone.utc)
+    location_value = location_text.strip() if location_text and location_text.strip() else None
+    location_resolution = resolve_location(session, location_value)
     try:
         media_store = PrivateLocalMediaStore(settings.complaint_media_storage_dir)
         object_key = media_store.save_image(normalized_image)
@@ -1012,12 +1317,17 @@ def create_complaint(
     try:
         complaint, _ = submit_complaint_with_image(
             session,
-            actor_subject=actor.subject,
+            actor_subject=None,
             description=description.strip() if description and description.strip() else None,
-            location_text=(location_text.strip() if location_text and location_text.strip() else None),
+            location_text=location_value,
             correlation_id=request.state.correlation_id,
             object_key=object_key,
             normalized_image=normalized_image,
+            access_secret_verifier=verifier,
+            access_key_id=settings.anonymous_access_hmac_key_id,
+            access_expires_at=credential_created_at + timedelta(days=settings.anonymous_access_secret_ttl_days),
+            jurisdiction_id=location_resolution.jurisdiction_id if location_resolution else None,
+            ward_id=location_resolution.ward_id if location_resolution else None,
         )
     except Exception:
         session.rollback()
@@ -1037,9 +1347,12 @@ def create_complaint(
         public_reference=complaint.public_reference,
         description=complaint.description,
         location_text=complaint.location_text,
+        jurisdiction_id=complaint.jurisdiction_id,
+        ward_id=complaint.ward_id,
         status=complaint.status,
         analysis_status="pending",
         created_at=complaint.created_at,
+        access_secret=access_secret,
     )
 
 
@@ -1066,39 +1379,45 @@ def read_complaints(
 
 @router.get("/{public_reference}", response_model=ComplaintRead)
 def read_complaint(
+    request: Request,
+    response: Response,
     public_reference: str = Path(max_length=32),
+    access_secret: str | None = Header(default=None, alias="X-Complaint-Access-Token"),
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_citizen),
+    settings: Settings = Depends(get_settings),
+    actor: Actor | None = Depends(get_optional_citizen),
 ) -> ComplaintRead:
-    complaint = get_owned_complaint(
-        session,
+    response.headers["Cache-Control"] = "private, no-store"
+    complaint, _ = _require_complaint_access(
+        request=request,
+        session=session,
         public_reference=public_reference,
-        actor_subject=actor.subject,
+        access_secret=access_secret,
+        actor=actor,
+        settings=settings,
     )
-    if complaint is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "not_found", "message": "Complaint was not found."},
-        )
     return ComplaintRead.model_validate(complaint)
 
 
 @router.get("/{public_reference}/analysis", response_model=ComplaintAnalysisStatusRead)
 def read_complaint_analysis(
+    request: Request,
+    response: Response,
     public_reference: str = Path(max_length=32),
+    access_secret: str | None = Header(default=None, alias="X-Complaint-Access-Token"),
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_citizen),
+    settings: Settings = Depends(get_settings),
+    actor: Actor | None = Depends(get_optional_citizen),
 ) -> ComplaintAnalysisStatusRead:
-    complaint = get_owned_complaint(
-        session,
+    response.headers["Cache-Control"] = "private, no-store"
+    complaint, _ = _require_complaint_access(
+        request=request,
+        session=session,
         public_reference=public_reference,
-        actor_subject=actor.subject,
+        access_secret=access_secret,
+        actor=actor,
+        settings=settings,
     )
-    if complaint is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "not_found", "message": "Complaint was not found."},
-        )
     job, analysis = get_complaint_analysis(session, complaint_id=complaint.id)
     if job is None:
         raise HTTPException(
@@ -1123,22 +1442,25 @@ def read_complaint_analysis(
 
 @router.get("/{public_reference}/events", response_model=ComplaintEventPage)
 def read_complaint_events(
+    request: Request,
+    response: Response,
     public_reference: str = Path(max_length=32),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=10_000),
+    access_secret: str | None = Header(default=None, alias="X-Complaint-Access-Token"),
     session: Session = Depends(get_session),
-    actor: Actor = Depends(get_current_citizen),
+    settings: Settings = Depends(get_settings),
+    actor: Actor | None = Depends(get_optional_citizen),
 ) -> ComplaintEventPage:
-    complaint = get_owned_complaint(
-        session,
+    response.headers["Cache-Control"] = "private, no-store"
+    complaint, _ = _require_complaint_access(
+        request=request,
+        session=session,
         public_reference=public_reference,
-        actor_subject=actor.subject,
+        access_secret=access_secret,
+        actor=actor,
+        settings=settings,
     )
-    if complaint is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "not_found", "message": "Complaint was not found."},
-        )
     events, has_more = list_citizen_visible_events(
         session,
         complaint_id=complaint.id,
@@ -1151,3 +1473,38 @@ def read_complaint_events(
         offset=offset,
         next_offset=offset + limit if has_more else None,
     )
+
+
+@router.post("/{public_reference}/access/revoke", status_code=status.HTTP_204_NO_CONTENT)
+def revoke_complaint_access(
+    request: Request,
+    response: Response,
+    public_reference: str = Path(max_length=32),
+    access_secret: str | None = Header(default=None, alias="X-Complaint-Access-Token"),
+    session: Session = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    response.headers["Cache-Control"] = "no-store"
+    client_host = request.client.host if request.client is not None else "unknown"
+    credential = authorized_complaint_by_secret(
+        session,
+        public_reference=public_reference,
+        secret=access_secret,
+        client_host=client_host,
+        settings=settings,
+    )
+    if credential is None:
+        raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Complaint was not found."})
+    complaint, stored_credential = credential
+    now = datetime.now(timezone.utc)
+    stored_credential.revoked_at = now
+    session.add(ComplaintEvent(
+        complaint_id=complaint.id,
+        event_type="anonymous_complaint_access_revoked",
+        actor_subject=complaint.owner_subject,
+        correlation_id=request.state.correlation_id,
+        visibility="internal",
+        occurred_at=now,
+    ))
+    session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

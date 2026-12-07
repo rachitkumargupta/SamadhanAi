@@ -1,37 +1,54 @@
-from dataclasses import dataclass
+"""Citizen JWT checks; staff authentication lives in staff_identity.py."""
 
 import jwt
 from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPAuthorizationCredentials
 from jwt import InvalidTokenError
 
+from backend.app.actors import Actor
 from backend.app.config import Settings, get_settings
-
-
-bearer_scheme = HTTPBearer(auto_error=False)
-
-
-@dataclass(frozen=True)
-class Actor:
-    subject: str
-    role: str
+from backend.app.security_bearer import bearer_scheme
+from backend.app.staff_identity import (
+    get_current_analyst_reviewer,
+    get_current_escalation_reader,
+    get_current_independent_verification_reviewer,
+    get_current_monitoring_registrar,
+    get_current_resolution_officer,
+    get_current_routing_assigner,
+    get_current_senior_verification_authority,
+    get_current_staff,
+    get_current_staff_manager,
+)
+from backend.app.database import get_session
+from backend.app.models import StaffCapabilityGrant
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 
 def get_current_citizen(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
 ) -> Actor:
-    unauthorized = HTTPException(
+    if credentials is None:
+        raise _citizen_unauthorized()
+    actor = decode_citizen_token(credentials.credentials, settings)
+    if actor is None:
+        raise _citizen_unauthorized()
+    return actor
+
+
+def _citizen_unauthorized() -> HTTPException:
+    return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail={"code": "authentication_required", "message": "A valid citizen token is required."},
         headers={"WWW-Authenticate": "Bearer"},
     )
-    if credentials is None:
-        raise unauthorized
 
+
+def decode_citizen_token(token: str, settings: Settings) -> Actor | None:
     try:
         claims = jwt.decode(
-            credentials.credentials,
+            token,
             settings.jwt_secret.get_secret_value(),
             algorithms=["HS256"],
             issuer=settings.jwt_issuer,
@@ -39,147 +56,35 @@ def get_current_citizen(
             options={"require": ["sub", "iss", "aud", "exp"]},
         )
     except InvalidTokenError:
-        raise unauthorized from None
-
+        return None
     subject = claims.get("sub")
     role = claims.get("role")
     if not isinstance(subject, str) or not subject.strip() or role != "citizen":
-        raise unauthorized
-    return Actor(subject=subject, role=role)
+        return None
+    return Actor(subject=subject, role="citizen")
 
 
-def get_current_analyst_reviewer(
+def get_optional_citizen(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
-) -> Actor:
-    """Require an explicit reviewer capability from the trusted JWT issuer.
-
-    The project must grant this capability only to staff authorized for the
-    review queue. It deliberately does not infer reviewer access from a citizen
-    token or from a broad administrator role.
-    """
-    unauthorized = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail={"code": "authentication_required", "message": "A valid staff token is required."},
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+) -> Actor | None:
     if credentials is None:
-        raise unauthorized
+        return None
+    return decode_citizen_token(credentials.credentials, settings)
 
-    try:
-        claims = jwt.decode(
-            credentials.credentials,
-            settings.jwt_secret.get_secret_value(),
-            algorithms=["HS256"],
-            issuer=settings.jwt_issuer,
-            audience=settings.jwt_audience,
-            options={"require": ["sub", "iss", "aud", "exp"]},
-        )
-    except InvalidTokenError:
-        raise unauthorized from None
-
-    subject = claims.get("sub")
-    role = claims.get("role")
-    permissions = claims.get("permissions", [])
-    if not isinstance(subject, str) or not subject.strip() or role == "citizen":
-        raise unauthorized
-    if not isinstance(permissions, list) or "complaint_analysis:review" not in permissions:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "review_permission_required", "message": "Complaint analysis review access is required."},
-        )
-    return Actor(subject=subject, role=role if isinstance(role, str) else "staff")
-
-def _get_current_staff_with_permission(
-    credentials: HTTPAuthorizationCredentials | None,
-    settings: Settings,
-    permission: str,
-) -> Actor:
-    unauthorized = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail={"code": "authentication_required", "message": "A valid staff token is required."},
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    if credentials is None:
-        raise unauthorized
-    try:
-        claims = jwt.decode(
-            credentials.credentials,
-            settings.jwt_secret.get_secret_value(),
-            algorithms=["HS256"],
-            issuer=settings.jwt_issuer,
-            audience=settings.jwt_audience,
-            options={"require": ["sub", "iss", "aud", "exp"]},
-        )
-    except InvalidTokenError:
-        raise unauthorized from None
-    subject = claims.get("sub")
-    role = claims.get("role")
-    permissions = claims.get("permissions", [])
-    if not isinstance(subject, str) or not subject.strip() or role == "citizen":
-        raise unauthorized
-    if not isinstance(permissions, list) or permission not in permissions:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "permission_required", "message": f"The {permission} permission is required."},
-        )
-    return Actor(subject=subject, role=role if isinstance(role, str) else "staff")
-
-
-def get_current_resolution_officer(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    settings: Settings = Depends(get_settings),
-) -> Actor:
-    return _get_current_staff_with_permission(credentials, settings, "complaint:resolve")
-
-
-def get_current_monitoring_registrar(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    settings: Settings = Depends(get_settings),
-) -> Actor:
-    """Require the trusted assignment workflow's Agent 3 registration capability."""
-    return _get_current_staff_with_permission(credentials, settings, "complaint:monitoring:register")
-
-
-def get_current_independent_verification_reviewer(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    settings: Settings = Depends(get_settings),
-) -> Actor:
-    return _get_current_staff_with_permission(credentials, settings, "complaint_verification:review")
-
-def get_current_senior_verification_authority(
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    settings: Settings = Depends(get_settings),
-) -> Actor:
-    return _get_current_staff_with_permission(credentials, settings, "complaint_verification:senior_review")
 
 def get_current_notification_recipient(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     settings: Settings = Depends(get_settings),
+    session: Session = Depends(get_session),
 ) -> Actor:
-    unauthorized = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail={"code": "authentication_required", "message": "A valid account token is required."},
-        headers={"WWW-Authenticate": "Bearer"},
-    )
     if credentials is None:
-        raise unauthorized
-    try:
-        claims = jwt.decode(
-            credentials.credentials,
-            settings.jwt_secret.get_secret_value(),
-            algorithms=["HS256"],
-            issuer=settings.jwt_issuer,
-            audience=settings.jwt_audience,
-            options={"require": ["sub", "iss", "aud", "exp"]},
-        )
-    except InvalidTokenError:
-        raise unauthorized from None
-    subject = claims.get("sub")
-    role = claims.get("role")
-    if not isinstance(subject, str) or not subject.strip() or not isinstance(role, str):
-        raise unauthorized
-    if role != "citizen":
-        return _get_current_staff_with_permission(credentials, settings, "monitoring_notifications:read")
-    return Actor(subject=subject, role=role)
+        raise HTTPException(status_code=401, detail={"code": "authentication_required", "message": "A valid account sign-in is required."}, headers={"WWW-Authenticate": "Bearer"})
+    citizen = decode_citizen_token(credentials.credentials, settings)
+    if citizen is not None:
+        return citizen
+    actor = get_current_staff(credentials, settings, session)
+    if "monitoring_notifications:read" not in actor.capabilities:
+        raise HTTPException(status_code=403, detail={"code": "permission_required", "message": "The monitoring_notifications:read capability is required."})
+    return actor
 

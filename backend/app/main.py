@@ -12,8 +12,10 @@ from backend.app.routes import (
     staff_router,
     verification_review_router,
     notifications_router,
+    routing_router,
 )
 from backend.app.agents.complaint_analyst import MAX_IMAGE_BYTES
+from backend.app.staff_routes import router as staff_workflows_router
 
 
 app = FastAPI(title="Samadhan AI API", version="0.1.0")
@@ -36,6 +38,8 @@ app.include_router(monitoring_router)
 app.include_router(resolution_router)
 app.include_router(verification_review_router)
 app.include_router(notifications_router)
+app.include_router(routing_router)
+app.include_router(staff_workflows_router)
 install_error_handlers(app)
 
 
