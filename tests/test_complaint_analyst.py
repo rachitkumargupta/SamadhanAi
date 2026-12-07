@@ -19,7 +19,8 @@ from backend.app.agents.complaint_analyst import (
     ComplaintAnalyst,
     IssueCategory,
     MissingInformationCode,
-    OpenAIResponsesProvider,
+    DetectedIssueDraft,
+    GeminiDeveloperAPIProvider,
     RecommendationLevel,
     AnalystUnavailable,
     build_complaint_analyst,
@@ -47,17 +48,39 @@ class StubProvider:
         return self.response
 
 
-class StubResponses:
-    def __init__(self, parsed=None, error=None):
-        self.parsed = parsed
+class StubGeminiModels:
+    def __init__(self, text=None, error=None):
+        self.text = text
         self.error = error
         self.kwargs = None
 
-    def parse(self, **kwargs):
+    def generate_content(self, **kwargs):
         self.kwargs = kwargs
         if self.error:
             raise self.error
-        return SimpleNamespace(output_parsed=self.parsed)
+        return SimpleNamespace(text=self.text)
+
+
+class StubPart:
+    @staticmethod
+    def from_bytes(*, data, mime_type):
+        return {"test_image_bytes": data, "mime_type": mime_type}
+
+
+class StubGeminiTypes:
+    Part = StubPart
+
+
+class StubGeminiError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class StubGeminiSDKAPIError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
 
 
 def completed(**updates):
@@ -92,7 +115,8 @@ class ComplaintAnalystTests(unittest.TestCase):
         self.assertEqual(provider.args["description"], "road damage")
         self.assertEqual(provider.args["location_text"], "ward 4")
         self.assertIn(IssueCategory.ROADS_POTHOLES.value, provider.args["allowed_categories"])
-        self.assertTrue(provider.args["image_data_url"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(provider.args["image_mime_type"], "image/jpeg")
+        self.assertTrue(provider.args["image_bytes"].startswith(b"\xff\xd8"))
         self.assertEqual(provider.args["category_descriptions"][IssueCategory.ROADS_POTHOLES.value],
                          AnalysisPolicy.load().taxonomy[IssueCategory.ROADS_POTHOLES.value])
 
@@ -254,74 +278,129 @@ class ComplaintAnalystTests(unittest.TestCase):
                 AnalystInput(image=image_bytes(), description="street issue")
             )
 
-    def test_openai_adapter_uses_structured_non_stored_image_request(self):
-        responses = StubResponses(parsed=completed())
-        provider = OpenAIResponsesProvider(
+    def test_gemini_adapter_sends_image_context_and_json_schema(self):
+        legacy = completed().model_dump()
+        draft = ComplaintAnalysisDraft.model_validate({
+            key: value for key, value in legacy.items() if key in ComplaintAnalysisDraft.model_fields
+        })
+        responses = StubGeminiModels(text=draft.model_dump_json())
+        provider = GeminiDeveloperAPIProvider(
             api_key="test-key",
-            model="vision-test-model",
-            client=SimpleNamespace(responses=responses),
+            model="gemini-3.1-flash-lite",
+            client=SimpleNamespace(models=responses),
+            sdk_types=StubGeminiTypes,
         )
         result = provider.analyze(
-            image_data_url="data:image/jpeg;base64,ZmFrZQ==",
+            image_bytes=b"normalized-jpeg",
+            image_mime_type="image/jpeg",
             description="A road defect",
             location_text="Ward 4",
         )
         self.assertEqual(result.category, IssueCategory.ROADS_POTHOLES.value)
-        self.assertFalse(responses.kwargs["store"])
-        self.assertEqual(responses.kwargs["max_output_tokens"], 1200)
-        self.assertIs(responses.kwargs["text_format"], ComplaintAnalysisDraft)
-        self.assertEqual(responses.kwargs["input"][1]["content"][1]["type"], "input_image")
+        self.assertEqual(result.schema_version, ANALYSIS_SCHEMA_VERSION)
+        self.assertEqual(responses.kwargs["model"], "gemini-3.1-flash-lite")
+        self.assertEqual(responses.kwargs["config"]["response_mime_type"], "application/json")
+        self.assertEqual(responses.kwargs["config"]["max_output_tokens"], 1200)
+        schema = responses.kwargs["config"]["response_json_schema"]
+        self.assertIsInstance(schema, dict)
+        self.assertEqual(schema["type"], "object")
+        self.assertNotIn("schema_version", schema["properties"])
 
-    def test_openai_adapter_wraps_transport_errors_and_empty_output(self):
-        for responses in (StubResponses(error=TimeoutError()), StubResponses(parsed=None)):
-            with self.subTest(responses=responses), self.assertRaises(AnalystProviderError):
-                OpenAIResponsesProvider(
+        def contains_max_items(value):
+            if isinstance(value, dict):
+                return "maxItems" in value or any(contains_max_items(item) for item in value.values())
+            if isinstance(value, list):
+                return any(contains_max_items(item) for item in value)
+            return False
+
+        self.assertFalse(contains_max_items(schema))
+        self.assertEqual(responses.kwargs["contents"][1]["test_image_bytes"], b"normalized-jpeg")
+        self.assertIn("A road defect", responses.kwargs["contents"][0])
+        self.assertIn("Ward 4", responses.kwargs["contents"][0])
+
+    def test_gemini_adapter_classifies_errors_and_rejects_empty_or_malformed_output(self):
+        cases = [
+            (StubGeminiModels(error=TimeoutError()), "provider_network_error", True),
+            (StubGeminiModels(error=StubGeminiError(401, "unauthorized")), "provider_auth_or_access_denied", False),
+            (StubGeminiModels(error=StubGeminiSDKAPIError(503, "unavailable")), "provider_transient_http_error", True),
+            (StubGeminiModels(error=StubGeminiSDKAPIError(400, "invalid argument")), "provider_invalid_request", False),
+            (StubGeminiModels(error=StubGeminiSDKAPIError("INVALID_ARGUMENT", "invalid argument")), "provider_invalid_request", False),
+            (StubGeminiModels(error=StubGeminiError(429, "quota exhausted")), "provider_quota_exhausted", False),
+            (StubGeminiModels(error=StubGeminiError(429, "rate limit")), "provider_rate_limited", True),
+            (StubGeminiModels(error=StubGeminiError(503, "unavailable")), "provider_transient_http_error", True),
+            (StubGeminiModels(text=""), "empty_response", False),
+            (StubGeminiModels(text="not-json"), "invalid_response", False),
+        ]
+        for responses, code, retryable in cases:
+            with self.subTest(code=code), self.assertRaises(AnalystProviderError) as caught:
+                GeminiDeveloperAPIProvider(
                     api_key="test-key",
-                    model="vision-test-model",
-                    client=SimpleNamespace(responses=responses),
-                ).analyze(image_data_url="data:image/jpeg;base64,AA==", description=None, location_text=None)
-
-    def test_installed_openai_sdk_builds_structured_request_without_external_network(self):
-        import httpx
-        from openai import OpenAI
-
-        captured = {}
-
-        def respond(request):
-            captured.update(json.loads(request.content))
-            return httpx.Response(503, request=request, json={"error": {"message": "stubbed"}})
-
-        client = OpenAI(
-            api_key="test-key",
-            max_retries=0,
-            http_client=httpx.Client(transport=httpx.MockTransport(respond)),
-        )
-        try:
-            provider = OpenAIResponsesProvider(
-                api_key="test-key", model="gpt-6-luna", client=client
-            )
-            with self.assertRaises(AnalystProviderError):
-                provider.analyze(
-                    image_data_url="data:image/jpeg;base64,AA==",
-                    description="A road issue",
-                    location_text=None,
-                )
-        finally:
-            client.close()
-        self.assertFalse(captured["store"])
-        self.assertEqual(captured["max_output_tokens"], 1200)
-        self.assertEqual(captured["text"]["format"]["type"], "json_schema")
-        self.assertIn("contradictory_information", captured["text"]["format"]["schema"]["properties"])
+                    model="gemini-3.1-flash-lite",
+                    client=SimpleNamespace(models=responses),
+                    sdk_types=StubGeminiTypes,
+                ).analyze(image_bytes=b"jpeg", image_mime_type="image/jpeg", description=None, location_text=None)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(caught.exception.retryable, retryable)
 
     def test_missing_credentials_are_explicit(self):
         settings = SimpleNamespace(
-            openai_api_key=None,
-            complaint_analyst_model="vision-test-model",
+            gemini_api_key=None,
+            complaint_analyst_model="gemini-3.1-flash-lite",
             complaint_analyst_timeout_seconds=1,
             complaint_analyst_categories="roads_potholes",
         )
         with self.assertRaises(AnalystUnavailable):
             build_complaint_analyst(settings)
+
+    def test_multi_issue_output_preserves_distinct_categories_and_reviews_routing(self):
+        issue_a = DetectedIssueDraft(
+            problem_description="A garbage pile is blocking the drain.",
+            category="garbage_sanitation",
+            confidence_level=ConfidenceLevel.HIGH,
+            visible_evidence=["Garbage is accumulated over a drain opening."],
+            priority_factors=[PriorityFactor(criterion="public_access_obstructed", evidence="Garbage is accumulated over a drain opening.")],
+            human_review_recommended=False,
+        )
+        issue_b = DetectedIssueDraft(
+            problem_description="A separate exposed electrical cable is visible.",
+            category="streetlights_electrical",
+            confidence_level=ConfidenceLevel.MEDIUM,
+            visible_evidence=["An exposed cable is visible beside the drain."],
+            human_review_recommended=True,
+        )
+        root = completed().model_dump()
+        draft = ComplaintAnalysisDraft.model_validate({
+            **{key: value for key, value in root.items() if key in ComplaintAnalysisDraft.model_fields},
+            "detected_issues": [issue_a, issue_b],
+        })
+        result = ComplaintAnalyst(StubProvider(draft)).analyze(
+            AnalystInput(image=image_bytes(), description="Garbage and exposed cable near a blocked drain", location_text="Ward 4")
+        )
+        self.assertEqual([item.category for item in result.detected_issues], ["garbage_sanitation", "streetlights_electrical"])
+        self.assertTrue(result.possible_multi_department)
+        self.assertTrue(result.human_review_recommended)
+        self.assertEqual(result.detected_issues[0].priority_recommendation, RecommendationLevel.HIGH)
+        self.assertIsNone(result.detected_issues[0].department_suggestion)
+        self.assertIsNone(result.detected_issues[0].subcategory)
+
+    def test_uncertain_issue_uses_fallback_category_and_requires_review(self):
+        issue = DetectedIssueDraft(
+            problem_description="An unclear shape may be an infrastructure problem.",
+            category="invented_category",
+            confidence_level=ConfidenceLevel.LOW,
+            visible_evidence=["An indistinct object is visible."],
+            human_review_recommended=False,
+        )
+        root = completed().model_dump()
+        draft = ComplaintAnalysisDraft.model_validate({
+            **{key: value for key, value in root.items() if key in ComplaintAnalysisDraft.model_fields},
+            "detected_issues": [issue],
+        })
+        result = ComplaintAnalyst(StubProvider(draft)).analyze(
+            AnalystInput(image=image_bytes(), description="Something may be damaged", location_text="Ward 4")
+        )
+        self.assertEqual(result.detected_issues[0].category, "other_uncertain")
+        self.assertTrue(result.detected_issues[0].human_review_recommended)
 
     def test_rejects_category_outside_configured_taxonomy(self):
         analyst = ComplaintAnalyst(

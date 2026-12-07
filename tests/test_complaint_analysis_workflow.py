@@ -138,6 +138,7 @@ class ComplaintAnalysisWorkflowTests(unittest.TestCase):
             self.assertEqual(job.status, "succeeded")
             self.assertEqual(run.status, "completed")
             self.assertEqual(saved.result["category"], IssueCategory.ROADS_POTHOLES.value)
+            self.assertEqual(saved.provider, "google_gemini")
             self.assertEqual(saved.agent_run_id, run.id)
             self.assertEqual(complaint.status, "submitted")
 
@@ -162,7 +163,7 @@ class ComplaintAnalysisWorkflowTests(unittest.TestCase):
                     job_id=job.id,
                     attempt_number=job.attempt_count,
                     agent_name="complaint_analyst",
-                    provider="openai",
+                    provider="google_gemini",
                     model=self.settings.complaint_analyst_model,
                     schema_version=ANALYSIS_SCHEMA_VERSION,
                     status="running",
@@ -195,6 +196,42 @@ class ComplaintAnalysisWorkflowTests(unittest.TestCase):
             self.assertEqual(len(runs), 3)
             self.assertTrue(all(run.status == "failed" for run in runs))
             self.assertFalse(any("private details" in (run.error_code or "") for run in runs))
+
+    def test_nonretryable_provider_error_fails_once_without_persisting_analysis(self):
+        worker = self.worker(StubAnalyst(error=AnalystProviderError(
+            "safe failure", code="provider_quota_exhausted", retryable=False
+        )))
+        worker.process_one()
+        with self.sessions() as session:
+            job = session.get(BackgroundJob, self.job.id)
+            analyses = list(session.scalars(select(ComplaintAnalysis).where(
+                ComplaintAnalysis.complaint_id == self.complaint.id
+            )))
+            self.assertEqual(job.status, "failed")
+            self.assertEqual(job.error_code, "provider_quota_exhausted")
+            self.assertEqual(job.attempt_count, 1)
+            self.assertEqual(analyses, [])
+
+    def test_transient_failure_then_success_saves_one_analysis_record(self):
+        transient = self.worker(StubAnalyst(error=AnalystProviderError(
+            "temporary unavailable", code="provider_transient_http_error", retryable=True
+        )))
+        transient.process_one()
+        with self.sessions() as session:
+            job = session.get(BackgroundJob, self.job.id)
+            job.available_at = utc_now() - timedelta(seconds=1)
+            session.commit()
+        self.worker(StubAnalyst()).process_one()
+        with self.sessions() as session:
+            job = session.get(BackgroundJob, self.job.id)
+            analyses = list(session.scalars(select(ComplaintAnalysis).where(
+                ComplaintAnalysis.complaint_id == self.complaint.id
+            )))
+            runs = list(session.scalars(select(AgentRun).where(AgentRun.job_id == self.job.id)))
+            self.assertEqual(job.status, "succeeded")
+            self.assertEqual(len(analyses), 1)
+            self.assertEqual(len(runs), 2)
+            self.assertEqual({run.provider for run in runs}, {"google_gemini"})
 
     def test_missing_provider_configuration_fails_without_fabricating_analysis(self):
         worker = self.worker(StubAnalyst(error=RuntimeError("unused")))
